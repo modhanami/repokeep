@@ -1,0 +1,164 @@
+package gitexec
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func initTestRepos(t *testing.T) (bareDir, workDir string, runner *Runner) {
+	t.Helper()
+	ctx := context.Background()
+	runner = NewRunner()
+	base := t.TempDir()
+	bareDir = filepath.Join(base, "remote.git")
+	workDir = filepath.Join(base, "work")
+
+	if _, err := runner.Run(ctx, base, 0, "init", "--bare", "-b", "main", bareDir); err != nil {
+		t.Fatalf("init bare: %v", err)
+	}
+	if _, err := runner.Run(ctx, base, 0, "clone", bareDir, workDir); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	if _, err := runner.Run(ctx, workDir, 0, "config", "user.name", "Repokeep Test"); err != nil {
+		t.Fatalf("config user.name: %v", err)
+	}
+	if _, err := runner.Run(ctx, workDir, 0, "config", "user.email", "test@example.com"); err != nil {
+		t.Fatalf("config user.email: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := runner.StagePath(ctx, workDir, "README.md"); err != nil {
+		t.Fatalf("stage README: %v", err)
+	}
+	if err := runner.Commit(ctx, workDir, "initial"); err != nil {
+		t.Fatalf("initial commit: %v", err)
+	}
+	if _, err := runner.Push(ctx, workDir, "origin", "main"); err != nil {
+		t.Fatalf("initial push: %v", err)
+	}
+	return bareDir, workDir, runner
+}
+
+func TestGitExecFlow(t *testing.T) {
+	ctx := context.Background()
+	_, workDir, r := initTestRepos(t)
+
+	branch, err := r.CurrentBranch(ctx, workDir)
+	if err != nil || branch != "main" {
+		t.Fatalf("expected branch main, got %q (err=%v)", branch, err)
+	}
+
+	if op, err := r.InProgressOperation(ctx, workDir); err != nil || op != "" {
+		t.Fatalf("expected no in-progress op, got %q (err=%v)", op, err)
+	}
+
+	// File with space + temp file that should be excluded from staging.
+	notePath := filepath.Join(workDir, "sql notes.md")
+	tmpPath := filepath.Join(workDir, "scratch.tmp")
+	if err := os.WriteFile(notePath, []byte("SELECT 1;\n"), 0o644); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+	if err := os.WriteFile(tmpPath, []byte("temp"), 0o644); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+
+	entries, err := r.StatusPaths(ctx, workDir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 status entries, got %+v (err=%v)", entries, err)
+	}
+
+	if err := r.StageAllExcluding(ctx, workDir, []string{"*.tmp"}); err != nil {
+		t.Fatalf("StageAllExcluding: %v", err)
+	}
+
+	staged, err := r.StagedFiles(ctx, workDir)
+	if err != nil {
+		t.Fatalf("StagedFiles: %v", err)
+	}
+	if len(staged) != 1 || staged[0] != "sql notes.md" {
+		t.Fatalf("expected only 'sql notes.md' staged, got %v", staged)
+	}
+
+	if err := r.Commit(ctx, workDir, "add sql notes"); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	ahead, behind, err := r.AheadBehind(ctx, workDir, "origin", "main")
+	if err != nil || ahead != 1 || behind != 0 {
+		t.Fatalf("expected ahead=1 behind=0, got ahead=%d behind=%d err=%v", ahead, behind, err)
+	}
+
+	if _, err := r.Push(ctx, workDir, "origin", "main"); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	ahead, behind, err = r.AheadBehind(ctx, workDir, "origin", "main")
+	if err != nil || ahead != 0 || behind != 0 {
+		t.Fatalf("expected ahead=0 behind=0 after push, got ahead=%d behind=%d err=%v", ahead, behind, err)
+	}
+}
+
+func TestIsNetworkError(t *testing.T) {
+	if !IsNetworkError("fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com") {
+		t.Fatal("expected DNS error to classify as network error")
+	}
+	if !IsNetworkError("ssh: connect to host github.com port 22: Operation timed out") {
+		t.Fatal("expected SSH timeout to classify as network error")
+	}
+	if !IsNetworkError("kex_exchange_identification: read: Connection reset by peer") {
+		t.Fatal("expected kex_exchange_identification to classify as network error")
+	}
+	if !IsNetworkError("error: RPC failed; HTTP 503 curl 22") {
+		t.Fatal("expected HTTP 503 to classify as network error")
+	}
+	if !IsNetworkError("fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 502") {
+		t.Fatal("expected returned error 502 to classify as network error")
+	}
+	if IsNetworkError("remote: Repository not found.") {
+		t.Fatal("did not expect auth/not-found error to classify as network error")
+	}
+	if IsNetworkError("From /var/folders/T/Test1503008451/remote\nerror: could not apply a18c630... sync(win): 1 file (proxy-ssl-tls.md)") {
+		t.Fatal("did not expect rebase conflict mentioning 503/proxy/ssl/tls in path or filename to classify as network error")
+	}
+}
+
+func TestRepoHelpersAndCheckIgnore(t *testing.T) {
+	ctx := context.Background()
+	_, workDir, r := initTestRepos(t)
+
+	sub := filepath.Join(workDir, "nested", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	root, err := r.RepoRoot(ctx, sub)
+	if err != nil {
+		t.Fatalf("RepoRoot: %v", err)
+	}
+	if filepath.Base(root) != filepath.Base(workDir) {
+		t.Fatalf("expected repo root %s, got %s", workDir, root)
+	}
+
+	remotes, err := r.Remotes(ctx, workDir)
+	if err != nil || len(remotes) != 1 || remotes[0] != "origin" {
+		t.Fatalf("Remotes: %v err=%v", remotes, err)
+	}
+
+	hasCommits, err := r.HasCommits(ctx, workDir)
+	if err != nil || !hasCommits {
+		t.Fatalf("HasCommits: %v err=%v", hasCommits, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, ".gitignore"), []byte("node_modules/\n*.log\n"), 0o644); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	ignored, err := r.CheckIgnore(ctx, workDir, []string{"node_modules/", "debug.log", "notes.md"})
+	if err != nil {
+		t.Fatalf("CheckIgnore: %v", err)
+	}
+	if !ignored["node_modules"] || !ignored["debug.log"] || ignored["notes.md"] {
+		t.Fatalf("unexpected CheckIgnore result: %+v", ignored)
+	}
+}

@@ -1,0 +1,139 @@
+package syncer
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/modhanami/repokeep/internal/config"
+	"github.com/modhanami/repokeep/internal/gitexec"
+)
+
+// ConflictInfo summarizes an unresolved sync-conflict/* branch in a repo.
+type ConflictInfo struct {
+	RepoName     string `json:"repo_name"`
+	RepoPath     string `json:"repo_path"`
+	Branch       string `json:"branch"`
+	PinnedBranch string `json:"pinned_branch"`
+	Summary      string `json:"summary"`
+}
+
+// ListConflicts collects all local sync-conflict/* branches across repos.
+func ListConflicts(ctx context.Context, runner *gitexec.Runner, repos []config.RepoConfig) ([]ConflictInfo, error) {
+	if runner == nil {
+		runner = gitexec.NewRunner()
+	}
+	var out []ConflictInfo
+	for _, r := range repos {
+		branches, err := runner.ConflictBranches(ctx, r.Path)
+		if err != nil {
+			return nil, fmt.Errorf("list conflicts in %s: %w", r.DisplayName(), err)
+		}
+		for _, b := range branches {
+			summary, _ := runner.BranchCommitSummary(ctx, r.Path, b)
+			out = append(out, ConflictInfo{
+				RepoName:     r.DisplayName(),
+				RepoPath:     r.Path,
+				Branch:       b,
+				PinnedBranch: r.Branch,
+				Summary:      summary,
+			})
+		}
+	}
+	return out, nil
+}
+
+// ResolveConflictBranch picks the conflict branch in repo when branchArg is empty
+// (if exactly one exists) or validates branchArg exists.
+func ResolveConflictBranch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, branchArg string) (string, error) {
+	if runner == nil {
+		runner = gitexec.NewRunner()
+	}
+	branches, err := runner.ConflictBranches(ctx, repo.Path)
+	if err != nil {
+		return "", err
+	}
+	if len(branches) == 0 {
+		return "", fmt.Errorf("no sync-conflict branches found in %s", repo.DisplayName())
+	}
+	if strings.TrimSpace(branchArg) == "" {
+		if len(branches) == 1 {
+			return branches[0], nil
+		}
+		return "", fmt.Errorf("multiple conflict branches in %s (%s); specify branch name", repo.DisplayName(), strings.Join(branches, ", "))
+	}
+	for _, b := range branches {
+		if b == branchArg {
+			return b, nil
+		}
+	}
+	return "", fmt.Errorf("conflict branch %q not found in %s", branchArg, repo.DisplayName())
+}
+
+// DiffConflict returns diff --stat (or full patch when patch=true) between repo.Branch and conflictBranch.
+func DiffConflict(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string, patch bool) (string, error) {
+	if runner == nil {
+		runner = gitexec.NewRunner()
+	}
+	if patch {
+		return runner.DiffPatch(ctx, repo.Path, repo.Branch, conflictBranch)
+	}
+	return runner.DiffStat(ctx, repo.Path, repo.Branch, conflictBranch)
+}
+
+// ResolveKeepRemote discards the conflict branch locally and on remote (keeping the current pinned branch state).
+func ResolveKeepRemote(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {
+	if runner == nil {
+		runner = gitexec.NewRunner()
+	}
+	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
+		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
+	}
+	// Best-effort remote deletion (ignore if already removed on remote).
+	_, _ = runner.DeleteRemoteBranch(ctx, repo.Path, repo.Remote, conflictBranch)
+	return nil
+}
+
+// ResolveKeepLocal applies the conflict branch's file tree onto the pinned branch as a new commit,
+// pushes it, and deletes the conflict branch locally and on remote.
+func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {
+	if runner == nil {
+		runner = gitexec.NewRunner()
+	}
+	cur, err := runner.CurrentBranch(ctx, repo.Path)
+	if err != nil {
+		return err
+	}
+	if cur != repo.Branch {
+		return fmt.Errorf("repo %s is on branch %q, expected pinned branch %q", repo.DisplayName(), cur, repo.Branch)
+	}
+	entries, err := runner.StatusPaths(ctx, repo.Path)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("repo %s has uncommitted changes; commit or sync before resolving conflict", repo.DisplayName())
+	}
+
+	if err := runner.CheckoutTree(ctx, repo.Path, conflictBranch); err != nil {
+		return fmt.Errorf("checkout tree from %s: %w", conflictBranch, err)
+	}
+	hasStaged, err := runner.HasStagedChanges(ctx, repo.Path)
+	if err != nil {
+		return err
+	}
+	if hasStaged {
+		msg := fmt.Sprintf("resolve(conflict): keep local changes from %s", conflictBranch)
+		if err := runner.Commit(ctx, repo.Path, msg); err != nil {
+			return fmt.Errorf("commit conflict resolution: %w", err)
+		}
+		if _, err := runner.Push(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+			return fmt.Errorf("push conflict resolution: %w", err)
+		}
+	}
+	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
+		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
+	}
+	_, _ = runner.DeleteRemoteBranch(ctx, repo.Path, repo.Remote, conflictBranch)
+	return nil
+}
