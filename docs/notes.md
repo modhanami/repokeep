@@ -11,7 +11,7 @@ Original personal use case: a folder of AI agent notes by topic (steps, work SQL
 ## Current behavior
 
 - Single Go binary calling system `git` and `git-lfs` (`GIT_TERMINAL_PROMPT=0`, `HideWindow`/`CREATE_NO_WINDOW` on Windows so background runs never hang or flash console windows).
-- One global `config.toml` (parsed via `BurntSushi/toml`, manageable via `repokeep config ...`) watching multiple repos with optional per-repo aliases (`name`) and per-repo overrides.
+- One global `config.toml` (parsed via `BurntSushi/toml`, manageable via `repokeep config ...`) watching multiple repos with optional per-repo aliases (`name`), per-repo overrides, and optional committed repo-local `.repokeep.toml` files (precedence: `config.toml` repo override > `.repokeep.toml` > global `config.toml`; shell hooks and machine-specific fields are excluded from `.repokeep.toml`).
 - Starting defaults:
   - `debounce_sec = 10` (minimum `3`)
   - `max_wait_sec = 120`

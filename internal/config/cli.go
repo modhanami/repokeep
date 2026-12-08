@@ -24,6 +24,8 @@ func GlobalKeys() []KeySpec {
 		{Name: "lfs_threshold_mb", Type: "int", Description: "Auto-LFS threshold for non-binary files (>= 1)", RepoScoped: true},
 		{Name: "max_file_mb", Type: "int", Description: "Hard size cap before oversized policy applies (>= lfs_threshold_mb)", RepoScoped: true},
 		{Name: "oversized_policy", Type: "string", Description: "Oversized file policy: block or skip", RepoScoped: true},
+		{Name: "sync_mode", Type: "string", Description: "Sync direction: two_way, pull_only, or push_only", RepoScoped: true},
+		{Name: "commit_message_template", Type: "string", Description: "Commit subject template (placeholders: {{host}}, {{repo}}, {{branch}}, {{count}}, {{files}}, {{summary}}, {{date}}, {{time}}, {{timestamp}})", RepoScoped: true},
 		{Name: "lfs_extensions", Type: "list", Description: "File extensions always tracked by Git LFS"},
 		{Name: "ignore_globs", Type: "list", Description: "Filename globs excluded from watching and staging"},
 	}
@@ -43,82 +45,151 @@ func RepoKeys() []KeySpec {
 		{Name: "lfs_threshold_mb", Type: "int", Description: "Per-repo LFS threshold override (>= 1)", RepoScoped: true},
 		{Name: "max_file_mb", Type: "int", Description: "Per-repo max file size override", RepoScoped: true},
 		{Name: "oversized_policy", Type: "string", Description: "Per-repo oversized policy: block or skip", RepoScoped: true},
+		{Name: "sync_mode", Type: "string", Description: "Per-repo sync direction: two_way, pull_only, or push_only", RepoScoped: true},
+		{Name: "commit_message_template", Type: "string", Description: "Per-repo commit subject template override", RepoScoped: true},
+		{Name: "pre_commit_hook", Type: "string", Description: "Optional shell command run in repo before staging/committing", RepoScoped: true},
+		{Name: "post_pull_hook", Type: "string", Description: "Optional shell command run in repo after pulling remote commits", RepoScoped: true},
 		{Name: "auto_lfs", Type: "bool", Description: "Enable or disable automatic .gitattributes LFS tracking", RepoScoped: true},
 		{Name: "extra_ignore_globs", Type: "list", Description: "Additional ignore globs merged with global ignore_globs", RepoScoped: true},
 	}
 }
 
 // GetValue reads a global or repo-scoped key. The bool indicates whether a repo
-// override is explicitly set (always true for global keys and core repo fields).
+// override is explicitly set in global config.toml (always true for global keys and core repo fields).
 func GetValue(cfg Config, repoTarget, key string) (any, bool, error) {
+	val, src, err := GetValueWithSource(cfg, repoTarget, key)
+	if err != nil {
+		return nil, false, err
+	}
+	return val, src == "global" || src == "repo", nil
+}
+
+// GetValueWithSource reads a global or repo-scoped key (including any repo-local .repokeep.toml)
+// and returns the source label: "global", "repo", ".repokeep.toml", or "inherited".
+func GetValueWithSource(cfg Config, repoTarget, key string) (any, string, error) {
 	k := strings.ToLower(strings.TrimSpace(key))
 	if strings.TrimSpace(repoTarget) == "" {
 		switch k {
 		case "debounce_sec":
-			return cfg.DebounceSec, true, nil
+			return cfg.DebounceSec, "global", nil
 		case "max_wait_sec":
-			return cfg.MaxWaitSec, true, nil
+			return cfg.MaxWaitSec, "global", nil
 		case "min_push_interval_sec":
-			return cfg.MinPushIntervalSec, true, nil
+			return cfg.MinPushIntervalSec, "global", nil
 		case "pull_interval_sec":
-			return cfg.PullIntervalSec, true, nil
+			return cfg.PullIntervalSec, "global", nil
 		case "lfs_threshold_mb":
-			return cfg.LFSThresholdMB, true, nil
+			return cfg.LFSThresholdMB, "global", nil
 		case "max_file_mb":
-			return cfg.MaxFileMB, true, nil
+			return cfg.MaxFileMB, "global", nil
 		case "oversized_policy":
-			return cfg.OversizedPolicy, true, nil
+			return cfg.OversizedPolicy, "global", nil
+		case "sync_mode":
+			return cfg.SyncMode, "global", nil
+		case "commit_message_template":
+			return cfg.CommitMessageTemplate, "global", nil
 		case "lfs_extensions":
-			return append([]string(nil), cfg.LFSExtensions...), true, nil
+			return append([]string(nil), cfg.LFSExtensions...), "global", nil
 		case "ignore_globs":
-			return append([]string(nil), cfg.IgnoreGlobs...), true, nil
+			return append([]string(nil), cfg.IgnoreGlobs...), "global", nil
 		default:
-			return nil, false, fmt.Errorf("unknown global config key %q", key)
+			return nil, "", fmt.Errorf("unknown global config key %q", key)
 		}
 	}
 
 	_, repo, err := cfg.FindRepo(repoTarget)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
-	eff := cfg.EffectiveFor(*repo)
+	local, hasLocal, _ := LoadRepoLocal(repo.Path)
+	var localPtr *RepoLocalConfig
+	if hasLocal {
+		localPtr = &local
+	}
+	eff, autoLFS := cfg.EffectiveForWithLocal(*repo, localPtr)
+
+	pickSrc := func(repoSet, localSet bool) string {
+		if repoSet {
+			return "repo"
+		}
+		if localSet {
+			return RepoConfigFileName
+		}
+		return "inherited"
+	}
+
 	switch k {
 	case "name":
-		return repo.Name, repo.Name != "", nil
+		if repo.Name != "" {
+			return repo.Name, "repo", nil
+		}
+		return "", "inherited", nil
 	case "path":
-		return repo.Path, true, nil
+		return repo.Path, "repo", nil
 	case "branch":
-		return repo.Branch, true, nil
+		return repo.Branch, "repo", nil
 	case "remote":
-		return repo.Remote, true, nil
+		return repo.Remote, "repo", nil
 	case "paused":
-		return repo.Paused, true, nil
+		return repo.Paused, "repo", nil
 	case "debounce_sec":
-		return eff.DebounceSec, repo.DebounceSec != nil, nil
+		return eff.DebounceSec, pickSrc(repo.DebounceSec != nil, hasLocal && local.DebounceSec != nil), nil
 	case "max_wait_sec":
-		return eff.MaxWaitSec, repo.MaxWaitSec != nil, nil
+		return eff.MaxWaitSec, pickSrc(repo.MaxWaitSec != nil, hasLocal && local.MaxWaitSec != nil), nil
 	case "min_push_interval_sec":
-		return eff.MinPushIntervalSec, repo.MinPushIntervalSec != nil, nil
+		return eff.MinPushIntervalSec, pickSrc(repo.MinPushIntervalSec != nil, hasLocal && local.MinPushIntervalSec != nil), nil
 	case "pull_interval_sec":
-		return eff.PullIntervalSec, repo.PullIntervalSec != nil, nil
+		return eff.PullIntervalSec, pickSrc(repo.PullIntervalSec != nil, hasLocal && local.PullIntervalSec != nil), nil
 	case "lfs_threshold_mb":
-		return eff.LFSThresholdMB, repo.LFSThresholdMB != nil, nil
+		return eff.LFSThresholdMB, pickSrc(repo.LFSThresholdMB != nil, hasLocal && local.LFSThresholdMB != nil), nil
 	case "max_file_mb":
-		return eff.MaxFileMB, repo.MaxFileMB != nil, nil
+		return eff.MaxFileMB, pickSrc(repo.MaxFileMB != nil, hasLocal && local.MaxFileMB != nil), nil
 	case "oversized_policy":
-		return eff.OversizedPolicy, strings.TrimSpace(repo.OversizedPolicy) != "", nil
+		return eff.OversizedPolicy, pickSrc(strings.TrimSpace(repo.OversizedPolicy) != "", hasLocal && strings.TrimSpace(local.OversizedPolicy) != ""), nil
+	case "sync_mode":
+		return eff.SyncMode, pickSrc(strings.TrimSpace(repo.SyncMode) != "", hasLocal && strings.TrimSpace(local.SyncMode) != ""), nil
+	case "commit_message_template":
+		return eff.CommitMessageTemplate, pickSrc(strings.TrimSpace(repo.CommitMessageTemplate) != "", hasLocal && strings.TrimSpace(local.CommitMessageTemplate) != ""), nil
+	case "pre_commit_hook":
+		return repo.PreCommitHook, pickSrc(strings.TrimSpace(repo.PreCommitHook) != "", false), nil
+	case "post_pull_hook":
+		return repo.PostPullHook, pickSrc(strings.TrimSpace(repo.PostPullHook) != "", false), nil
 	case "auto_lfs":
-		return repo.AutoLFSEnabled(), repo.AutoLFS != nil, nil
+		return autoLFS, pickSrc(repo.AutoLFS != nil, hasLocal && local.AutoLFS != nil), nil
 	case "extra_ignore_globs":
-		return append([]string(nil), repo.ExtraIgnoreGlobs...), len(repo.ExtraIgnoreGlobs) > 0, nil
+		merged := mergeUniqueStrings(local.ExtraIgnoreGlobs, repo.ExtraIgnoreGlobs)
+		return merged, pickSrc(len(repo.ExtraIgnoreGlobs) > 0, hasLocal && len(local.ExtraIgnoreGlobs) > 0), nil
 	default:
-		return nil, false, fmt.Errorf("unknown repo config key %q", key)
+		return nil, "", fmt.Errorf("unknown repo config key %q", key)
 	}
 }
 
-// SetValue updates a global or repo-scoped key and validates the resulting Config.
+// SetValue updates a single global or repo-scoped key and validates the resulting Config.
 func SetValue(cfg *Config, repoTarget, key, rawVal string) error {
+	return SetValues(cfg, repoTarget, [][2]string{{key, rawVal}})
+}
+
+// SetValues applies multiple key/value updates atomically and validates the resulting Config.
+func SetValues(cfg *Config, repoTarget string, pairs [][2]string) error {
+	if len(pairs) == 0 {
+		return fmt.Errorf("at least one key=value pair is required")
+	}
 	copyCfg := cloneConfig(*cfg)
+
+	for _, pair := range pairs {
+		if err := applyValue(&copyCfg, repoTarget, pair[0], pair[1]); err != nil {
+			return err
+		}
+	}
+
+	if err := Validate(&copyCfg); err != nil {
+		return err
+	}
+	*cfg = copyCfg
+	return nil
+}
+
+func applyValue(copyCfg *Config, repoTarget, key, rawVal string) error {
 	k := strings.ToLower(strings.TrimSpace(key))
 	val := strings.TrimSpace(rawVal)
 
@@ -162,6 +233,10 @@ func SetValue(cfg *Config, repoTarget, key, rawVal string) error {
 			copyCfg.MaxFileMB = v
 		case "oversized_policy":
 			copyCfg.OversizedPolicy = strings.ToLower(val)
+		case "sync_mode":
+			copyCfg.SyncMode = strings.ToLower(val)
+		case "commit_message_template":
+			copyCfg.CommitMessageTemplate = val
 		case "lfs_extensions":
 			copyCfg.LFSExtensions = splitCSVList(val)
 		case "ignore_globs":
@@ -169,85 +244,89 @@ func SetValue(cfg *Config, repoTarget, key, rawVal string) error {
 		default:
 			return fmt.Errorf("unknown global config key %q", key)
 		}
-	} else {
-		_, repo, err := copyCfg.FindRepo(repoTarget)
-		if err != nil {
-			return err
-		}
-		switch k {
-		case "name":
-			repo.Name = val
-		case "branch":
-			if val == "" {
-				return fmt.Errorf("branch must not be empty")
-			}
-			repo.Branch = val
-		case "remote":
-			if val == "" {
-				return fmt.Errorf("remote must not be empty")
-			}
-			repo.Remote = val
-		case "paused":
-			b, err := strconv.ParseBool(val)
-			if err != nil {
-				return fmt.Errorf("invalid bool for %s: %q", k, rawVal)
-			}
-			repo.Paused = b
-		case "debounce_sec":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.DebounceSec = &v
-		case "max_wait_sec":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.MaxWaitSec = &v
-		case "min_push_interval_sec":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.MinPushIntervalSec = &v
-		case "pull_interval_sec":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.PullIntervalSec = &v
-		case "lfs_threshold_mb":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.LFSThresholdMB = &v
-		case "max_file_mb":
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid int for %s: %q", k, rawVal)
-			}
-			repo.MaxFileMB = &v
-		case "oversized_policy":
-			repo.OversizedPolicy = strings.ToLower(val)
-		case "auto_lfs":
-			b, err := strconv.ParseBool(val)
-			if err != nil {
-				return fmt.Errorf("invalid bool for %s: %q", k, rawVal)
-			}
-			repo.AutoLFS = &b
-		case "extra_ignore_globs":
-			repo.ExtraIgnoreGlobs = splitCSVList(val)
-		default:
-			return fmt.Errorf("unknown repo config key %q", key)
-		}
+		return nil
 	}
 
-	if err := Validate(&copyCfg); err != nil {
+	_, repo, err := copyCfg.FindRepo(repoTarget)
+	if err != nil {
 		return err
 	}
-	*cfg = copyCfg
+	switch k {
+	case "name":
+		repo.Name = val
+	case "branch":
+		if val == "" {
+			return fmt.Errorf("branch must not be empty")
+		}
+		repo.Branch = val
+	case "remote":
+		if val == "" {
+			return fmt.Errorf("remote must not be empty")
+		}
+		repo.Remote = val
+	case "paused":
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("invalid bool for %s: %q", k, rawVal)
+		}
+		repo.Paused = b
+	case "debounce_sec":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.DebounceSec = &v
+	case "max_wait_sec":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.MaxWaitSec = &v
+	case "min_push_interval_sec":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.MinPushIntervalSec = &v
+	case "pull_interval_sec":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.PullIntervalSec = &v
+	case "lfs_threshold_mb":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.LFSThresholdMB = &v
+	case "max_file_mb":
+		v, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid int for %s: %q", k, rawVal)
+		}
+		repo.MaxFileMB = &v
+	case "oversized_policy":
+		repo.OversizedPolicy = strings.ToLower(val)
+	case "sync_mode":
+		repo.SyncMode = strings.ToLower(val)
+	case "commit_message_template":
+		repo.CommitMessageTemplate = val
+	case "pre_commit_hook":
+		repo.PreCommitHook = val
+	case "post_pull_hook":
+		repo.PostPullHook = val
+	case "auto_lfs":
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("invalid bool for %s: %q", k, rawVal)
+		}
+		repo.AutoLFS = &b
+	case "extra_ignore_globs":
+		repo.ExtraIgnoreGlobs = splitCSVList(val)
+	default:
+		return fmt.Errorf("unknown repo config key %q", key)
+	}
 	return nil
 }
 
@@ -323,6 +402,10 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 				copyCfg.MaxFileMB = def.MaxFileMB
 			case "oversized_policy":
 				copyCfg.OversizedPolicy = def.OversizedPolicy
+			case "sync_mode":
+				copyCfg.SyncMode = def.SyncMode
+			case "commit_message_template":
+				copyCfg.CommitMessageTemplate = def.CommitMessageTemplate
 			case "lfs_extensions":
 				copyCfg.LFSExtensions = def.LFSExtensions
 			case "ignore_globs":
@@ -344,6 +427,10 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 			repo.LFSThresholdMB = nil
 			repo.MaxFileMB = nil
 			repo.OversizedPolicy = ""
+			repo.SyncMode = ""
+			repo.CommitMessageTemplate = ""
+			repo.PreCommitHook = ""
+			repo.PostPullHook = ""
 			repo.AutoLFS = nil
 			repo.ExtraIgnoreGlobs = nil
 		} else {
@@ -364,6 +451,14 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 				repo.MaxFileMB = nil
 			case "oversized_policy":
 				repo.OversizedPolicy = ""
+			case "sync_mode":
+				repo.SyncMode = ""
+			case "commit_message_template":
+				repo.CommitMessageTemplate = ""
+			case "pre_commit_hook":
+				repo.PreCommitHook = ""
+			case "post_pull_hook":
+				repo.PostPullHook = ""
 			case "auto_lfs":
 				repo.AutoLFS = nil
 			case "extra_ignore_globs":

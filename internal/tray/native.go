@@ -212,7 +212,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 					if cb.ConfigPath != "" {
 						go func() {
 							if _, err := os.Stat(cb.ConfigPath); err == nil {
-								_ = openPath(cb.ConfigPath)
+								_ = openTextFile(cb.ConfigPath)
 							} else {
 								_ = openPath(filepath.Dir(cb.ConfigPath))
 							}
@@ -222,7 +222,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 					if cb.LogPath != "" {
 						go func() {
 							if _, err := os.Stat(cb.LogPath); err == nil {
-								_ = openPath(cb.LogPath)
+								_ = openTextFile(cb.LogPath)
 							} else {
 								_ = openPath(filepath.Dir(cb.LogPath))
 							}

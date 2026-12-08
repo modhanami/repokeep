@@ -384,7 +384,8 @@ func (d *Daemon) reconcileWorkers() {
 	var toStop []*repoWorker
 	for k, w := range d.workers {
 		r, exists := desired[k]
-		if !exists || workerNeedsRestart(w, r, cfg.EffectiveFor(r)) {
+		nextEff := d.effectiveForWorker(cfg, r)
+		if !exists || workerNeedsRestart(w, r, nextEff) {
 			toStop = append(toStop, w)
 			delete(d.workers, k)
 			if !exists {
@@ -410,7 +411,7 @@ func (d *Daemon) reconcileWorkers() {
 		if parentCtx == nil {
 			continue
 		}
-		eff := cfg.EffectiveFor(r)
+		eff := d.effectiveForWorker(cfg, r)
 		wCtx, cancel := context.WithCancel(parentCtx)
 		w := &repoWorker{
 			repo:      r,
@@ -431,8 +432,22 @@ func (d *Daemon) reconcileWorkers() {
 	}
 }
 
+func (d *Daemon) effectiveForWorker(cfg config.Config, r config.RepoConfig) config.Config {
+	eff, _, _, err := cfg.ResolveEffective(r)
+	if err != nil {
+		d.logWarn(r.DisplayName(), "falling back to global config (%v)", err)
+		return cfg.EffectiveFor(r)
+	}
+	return eff
+}
+
 func workerNeedsRestart(w *repoWorker, next config.RepoConfig, nextEff config.Config) bool {
-	if w.repo.Branch != next.Branch || w.repo.Remote != next.Remote || w.repo.Paused != next.Paused || w.repo.Name != next.Name {
+	if w.repo.Branch != next.Branch ||
+		w.repo.Remote != next.Remote ||
+		w.repo.Paused != next.Paused ||
+		w.repo.Name != next.Name ||
+		w.repo.PreCommitHook != next.PreCommitHook ||
+		w.repo.PostPullHook != next.PostPullHook {
 		return true
 	}
 	if w.repo.AutoLFSEnabled() != next.AutoLFSEnabled() {
@@ -445,6 +460,8 @@ func workerNeedsRestart(w *repoWorker, next config.RepoConfig, nextEff config.Co
 		w.effCfg.LFSThresholdMB != nextEff.LFSThresholdMB ||
 		w.effCfg.MaxFileMB != nextEff.MaxFileMB ||
 		w.effCfg.OversizedPolicy != nextEff.OversizedPolicy ||
+		w.effCfg.SyncMode != nextEff.SyncMode ||
+		w.effCfg.CommitMessageTemplate != nextEff.CommitMessageTemplate ||
 		strings.Join(w.effCfg.IgnoreGlobs, "\x00") != strings.Join(nextEff.IgnoreGlobs, "\x00") ||
 		strings.Join(w.effCfg.LFSExtensions, "\x00") != strings.Join(nextEff.LFSExtensions, "\x00") {
 		return true
@@ -471,31 +488,33 @@ func (d *Daemon) runRepoLoop(ctx context.Context, w *repoWorker, cfg config.Conf
 	}
 
 	eff := w.effCfg
-	sched := watcher.NewScheduler(
-		time.Duration(eff.DebounceSec)*time.Second,
-		time.Duration(eff.MaxWaitSec)*time.Second,
-		time.Duration(eff.MinPushIntervalSec)*time.Second,
-	)
+	if eff.SyncMode != config.SyncModePullOnly {
+		sched := watcher.NewScheduler(
+			time.Duration(eff.DebounceSec)*time.Second,
+			time.Duration(eff.MaxWaitSec)*time.Second,
+			time.Duration(eff.MinPushIntervalSec)*time.Second,
+		)
 
-	primary := watcher.FSNotifyBackend{
-		IgnoreGlobs: eff.IgnoreGlobs,
-		IgnoreCheck: func(relPaths []string) map[string]bool {
-			res, err := d.runner.CheckIgnore(ctx, w.repo.Path, relPaths)
-			if err != nil {
-				return nil
-			}
-			return res
-		},
-	}
-	fallback := watcher.PollBackend{Interval: 2 * time.Second}
-
-	go sched.Run(ctx, runSync)
-	go func() {
-		if err := primary.Watch(ctx, w.repo.Path, sched.NotifyChange); err != nil && ctx.Err() == nil {
-			d.logWarn(w.repo.DisplayName(), "fsnotify watcher fallback to polling: %v", err)
-			_ = fallback.Watch(ctx, w.repo.Path, sched.NotifyChange)
+		primary := watcher.FSNotifyBackend{
+			IgnoreGlobs: eff.IgnoreGlobs,
+			IgnoreCheck: func(relPaths []string) map[string]bool {
+				res, err := d.runner.CheckIgnore(ctx, w.repo.Path, relPaths)
+				if err != nil {
+					return nil
+				}
+				return res
+			},
 		}
-	}()
+		fallback := watcher.PollBackend{Interval: 2 * time.Second}
+
+		go sched.Run(ctx, runSync)
+		go func() {
+			if err := primary.Watch(ctx, w.repo.Path, sched.NotifyChange); err != nil && ctx.Err() == nil {
+				d.logWarn(w.repo.DisplayName(), "fsnotify watcher fallback to polling: %v", err)
+				_ = fallback.Watch(ctx, w.repo.Path, sched.NotifyChange)
+			}
+		}()
+	}
 
 	// Initial sync on startup/reload, then periodic remote pull check.
 	runSync(ctx)

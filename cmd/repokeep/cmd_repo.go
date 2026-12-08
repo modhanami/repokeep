@@ -22,6 +22,7 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 		branch      string
 		remote      string
 		name        string
+		mode        string
 		noAutostart bool
 	)
 
@@ -93,11 +94,12 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 			wasEmpty := len(cfg.Repos) == 0
 
 			if err := cfg.AddRepo(config.RepoConfig{
-				Name:   strings.TrimSpace(name),
-				Path:   repoRoot,
-				Branch: branch,
-				Remote: remote,
-				Paused: false,
+				Name:     strings.TrimSpace(name),
+				Path:     repoRoot,
+				Branch:   branch,
+				Remote:   remote,
+				SyncMode: strings.TrimSpace(mode),
+				Paused:   false,
 			}); err != nil {
 				return err
 			}
@@ -140,6 +142,7 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 					"name":              strings.TrimSpace(name),
 					"branch":            branch,
 					"remote":            remote,
+					"sync_mode":         strings.TrimSpace(mode),
 					"daemon_reloaded":   daemonReloaded,
 					"daemon_started":    daemonStarted,
 					"service_installed": serviceInstalled,
@@ -150,7 +153,11 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 			if name != "" {
 				label = fmt.Sprintf("%s (%s)", name, repoRoot)
 			}
-			fmt.Printf("added %s (branch=%s remote=%s)\n", label, branch, remote)
+			if strings.TrimSpace(mode) != "" {
+				fmt.Printf("added %s (branch=%s remote=%s mode=%s)\n", label, branch, remote, strings.ToLower(strings.TrimSpace(mode)))
+			} else {
+				fmt.Printf("added %s (branch=%s remote=%s)\n", label, branch, remote)
+			}
 			if daemonReloaded {
 				fmt.Println("reloaded running daemon")
 			} else if daemonStarted {
@@ -169,6 +176,7 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 	cmd.Flags().StringVar(&branch, "branch", "", "pinned branch name (default: current branch)")
 	cmd.Flags().StringVar(&remote, "remote", "", "remote name (default: auto-detected)")
 	cmd.Flags().StringVar(&name, "name", "", "short alias for CLI and tray display")
+	cmd.Flags().StringVar(&mode, "mode", "", "sync direction: two_way, pull_only, or push_only (default: global sync_mode)")
 	cmd.Flags().BoolVar(&noAutostart, "no-autostart", false, "do not auto-install login service or start daemon")
 	return cmd
 }
@@ -278,9 +286,11 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 }
 
 func newSyncCmd(opts *cliOptions) *cobra.Command {
-	return &cobra.Command{
+	var dryRun bool
+
+	cmd := &cobra.Command{
 		Use:   "sync [repo]",
-		Short: "Run an immediate sync cycle for one repo or all repos",
+		Short: "Run an immediate sync cycle (or --dry-run preview) for one repo or all repos",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -302,14 +312,7 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 			}
 
 			var items []ipc.SyncItem
-			client := ipc.NewClient(cfgPath)
-			if _, pingErr := client.Ping(ctx); pingErr == nil {
-				res, err := client.Sync(ctx, target)
-				if err != nil {
-					return err
-				}
-				items = res.Results
-			} else {
+			if dryRun {
 				var selected []config.RepoConfig
 				if target == "" {
 					selected = cfg.Repos
@@ -322,12 +325,41 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 				}
 				s := syncer.New(gitexec.NewRunner())
 				for _, repo := range selected {
-					rep, syncErr := s.SyncOnce(ctx, repo, cfg)
+					rep, syncErr := s.DryRun(ctx, repo, cfg)
 					item := ipc.SyncItem{RepoName: repo.DisplayName(), Report: rep}
 					if syncErr != nil {
 						item.Error = syncErr.Error()
 					}
 					items = append(items, item)
+				}
+			} else {
+				client := ipc.NewClient(cfgPath)
+				if _, pingErr := client.Ping(ctx); pingErr == nil {
+					res, err := client.Sync(ctx, target)
+					if err != nil {
+						return err
+					}
+					items = res.Results
+				} else {
+					var selected []config.RepoConfig
+					if target == "" {
+						selected = cfg.Repos
+					} else {
+						_, repo, err := cfg.FindRepo(target)
+						if err != nil {
+							return err
+						}
+						selected = []config.RepoConfig{*repo}
+					}
+					s := syncer.New(gitexec.NewRunner())
+					for _, repo := range selected {
+						rep, syncErr := s.SyncOnce(ctx, repo, cfg)
+						item := ipc.SyncItem{RepoName: repo.DisplayName(), Report: rep}
+						if syncErr != nil {
+							item.Error = syncErr.Error()
+						}
+						items = append(items, item)
+					}
 				}
 			}
 
@@ -339,9 +371,35 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 				col := useColor(opts)
 				for _, item := range items {
 					rep := item.Report
-					stateStr := colorize(col, stateColor(rep.State), string(rep.State))
-					fmt.Printf("[%s] %s: %s (committed=%d pulled=%t pushed=%t)\n",
-						stateStr, item.RepoName, rep.Message, rep.CommittedFiles, rep.Pulled, rep.Pushed)
+					if dryRun {
+						tag := colorize(col, stateColor(rep.State), "dry-run")
+						fmt.Printf("[%s] %s (mode=%s): %s\n", tag, item.RepoName, rep.SyncMode, rep.Message)
+						if rep.CommitMessage != "" {
+							fmt.Printf("  commit msg: %s\n", rep.CommitMessage)
+						}
+						if len(rep.AddedLFSRules) > 0 {
+							fmt.Printf("  lfs rules:  %s\n", strings.Join(rep.AddedLFSRules, "; "))
+						}
+						if len(rep.WouldCommitFiles) > 0 {
+							fmt.Printf("  files:      %s\n", formatFilePreview(rep.WouldCommitFiles, 5))
+						}
+						if len(rep.SkippedOversized) > 0 {
+							fmt.Printf("  skipped:    %s\n", formatFilePreview(rep.SkippedOversized, 5))
+						}
+						if len(rep.WouldRunHooks) > 0 {
+							fmt.Printf("  hooks:      %s\n", strings.Join(rep.WouldRunHooks, ", "))
+						}
+					} else {
+						stateStr := colorize(col, stateColor(rep.State), string(rep.State))
+						fmt.Printf("[%s] %s: %s (committed=%d pulled=%t pushed=%t)\n",
+							stateStr, item.RepoName, rep.Message, rep.CommittedFiles, rep.Pulled, rep.Pushed)
+						if rep.CommitMessage != "" {
+							fmt.Printf("  commit msg: %s\n", rep.CommitMessage)
+						}
+						if len(rep.HooksRun) > 0 {
+							fmt.Printf("  hooks:      %s\n", strings.Join(rep.HooksRun, ", "))
+						}
+					}
 					if item.Error != "" {
 						fmt.Fprintf(os.Stderr, "  detail: %s\n", item.Error)
 					}
@@ -360,6 +418,16 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
+
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview LFS rules, commit message, pull/push counts, and hooks without modifying git state")
+	return cmd
+}
+
+func formatFilePreview(files []string, limit int) string {
+	if len(files) <= limit {
+		return strings.Join(files, ", ")
+	}
+	return fmt.Sprintf("%s, +%d more", strings.Join(files[:limit], ", "), len(files)-limit)
 }
 
 func notifyReloadBestEffort(ctx context.Context, cfgPath string) {

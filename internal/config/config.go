@@ -17,6 +17,16 @@ const (
 	OversizedPolicyBlock = "block"
 	// OversizedPolicySkip skips oversized files with a warning and continues syncing other files.
 	OversizedPolicySkip = "skip"
+
+	// SyncModeTwoWay commits local changes, pulls remote changes, and pushes local commits.
+	SyncModeTwoWay = "two_way"
+	// SyncModePullOnly fetches and pulls remote changes without committing or pushing local edits.
+	SyncModePullOnly = "pull_only"
+	// SyncModePushOnly commits and pushes local changes without pulling remote changes.
+	SyncModePushOnly = "push_only"
+
+	// DefaultCommitMessageTemplate is the default commit subject template.
+	DefaultCommitMessageTemplate = "sync({{host}}): {{summary}}"
 )
 
 // RepoConfig holds per-repository sync settings and optional global overrides.
@@ -27,15 +37,19 @@ type RepoConfig struct {
 	Remote string `toml:"remote" json:"remote"`
 	Paused bool   `toml:"paused" json:"paused"`
 
-	DebounceSec        *int     `toml:"debounce_sec,omitempty" json:"debounce_sec,omitempty"`
-	MaxWaitSec         *int     `toml:"max_wait_sec,omitempty" json:"max_wait_sec,omitempty"`
-	MinPushIntervalSec *int     `toml:"min_push_interval_sec,omitempty" json:"min_push_interval_sec,omitempty"`
-	PullIntervalSec    *int     `toml:"pull_interval_sec,omitempty" json:"pull_interval_sec,omitempty"`
-	LFSThresholdMB     *int     `toml:"lfs_threshold_mb,omitempty" json:"lfs_threshold_mb,omitempty"`
-	MaxFileMB          *int     `toml:"max_file_mb,omitempty" json:"max_file_mb,omitempty"`
-	OversizedPolicy    string   `toml:"oversized_policy,omitempty" json:"oversized_policy,omitempty"`
-	AutoLFS            *bool    `toml:"auto_lfs,omitempty" json:"auto_lfs,omitempty"`
-	ExtraIgnoreGlobs   []string `toml:"extra_ignore_globs,omitempty" json:"extra_ignore_globs,omitempty"`
+	SyncMode              string   `toml:"sync_mode,omitempty" json:"sync_mode,omitempty"`
+	CommitMessageTemplate string   `toml:"commit_message_template,omitempty" json:"commit_message_template,omitempty"`
+	PreCommitHook         string   `toml:"pre_commit_hook,omitempty" json:"pre_commit_hook,omitempty"`
+	PostPullHook          string   `toml:"post_pull_hook,omitempty" json:"post_pull_hook,omitempty"`
+	DebounceSec           *int     `toml:"debounce_sec,omitempty" json:"debounce_sec,omitempty"`
+	MaxWaitSec            *int     `toml:"max_wait_sec,omitempty" json:"max_wait_sec,omitempty"`
+	MinPushIntervalSec    *int     `toml:"min_push_interval_sec,omitempty" json:"min_push_interval_sec,omitempty"`
+	PullIntervalSec       *int     `toml:"pull_interval_sec,omitempty" json:"pull_interval_sec,omitempty"`
+	LFSThresholdMB        *int     `toml:"lfs_threshold_mb,omitempty" json:"lfs_threshold_mb,omitempty"`
+	MaxFileMB             *int     `toml:"max_file_mb,omitempty" json:"max_file_mb,omitempty"`
+	OversizedPolicy       string   `toml:"oversized_policy,omitempty" json:"oversized_policy,omitempty"`
+	AutoLFS               *bool    `toml:"auto_lfs,omitempty" json:"auto_lfs,omitempty"`
+	ExtraIgnoreGlobs      []string `toml:"extra_ignore_globs,omitempty" json:"extra_ignore_globs,omitempty"`
 }
 
 // DisplayName returns the repo's configured alias, falling back to its directory basename.
@@ -56,28 +70,32 @@ func (r RepoConfig) AutoLFSEnabled() bool {
 
 // Config holds global and per-repository settings for repokeep.
 type Config struct {
-	DebounceSec        int          `toml:"debounce_sec" json:"debounce_sec"`
-	MaxWaitSec         int          `toml:"max_wait_sec" json:"max_wait_sec"`
-	MinPushIntervalSec int          `toml:"min_push_interval_sec" json:"min_push_interval_sec"`
-	PullIntervalSec    int          `toml:"pull_interval_sec" json:"pull_interval_sec"`
-	LFSThresholdMB     int          `toml:"lfs_threshold_mb" json:"lfs_threshold_mb"`
-	MaxFileMB          int          `toml:"max_file_mb" json:"max_file_mb"`
-	OversizedPolicy    string       `toml:"oversized_policy" json:"oversized_policy"`
-	LFSExtensions      []string     `toml:"lfs_extensions" json:"lfs_extensions"`
-	IgnoreGlobs        []string     `toml:"ignore_globs" json:"ignore_globs"`
-	Repos              []RepoConfig `toml:"repos,omitempty" json:"repos"`
+	DebounceSec           int          `toml:"debounce_sec" json:"debounce_sec"`
+	MaxWaitSec            int          `toml:"max_wait_sec" json:"max_wait_sec"`
+	MinPushIntervalSec    int          `toml:"min_push_interval_sec" json:"min_push_interval_sec"`
+	PullIntervalSec       int          `toml:"pull_interval_sec" json:"pull_interval_sec"`
+	LFSThresholdMB        int          `toml:"lfs_threshold_mb" json:"lfs_threshold_mb"`
+	MaxFileMB             int          `toml:"max_file_mb" json:"max_file_mb"`
+	OversizedPolicy       string       `toml:"oversized_policy" json:"oversized_policy"`
+	SyncMode              string       `toml:"sync_mode" json:"sync_mode"`
+	CommitMessageTemplate string       `toml:"commit_message_template" json:"commit_message_template"`
+	LFSExtensions         []string     `toml:"lfs_extensions" json:"lfs_extensions"`
+	IgnoreGlobs           []string     `toml:"ignore_globs" json:"ignore_globs"`
+	Repos                 []RepoConfig `toml:"repos,omitempty" json:"repos"`
 }
 
 // DefaultConfig returns the starting defaults.
 func DefaultConfig() Config {
 	return Config{
-		DebounceSec:        10,
-		MaxWaitSec:         120,
-		MinPushIntervalSec: 20,
-		PullIntervalSec:    120,
-		LFSThresholdMB:     1,
-		MaxFileMB:          50,
-		OversizedPolicy:    OversizedPolicyBlock,
+		DebounceSec:           10,
+		MaxWaitSec:            120,
+		MinPushIntervalSec:    20,
+		PullIntervalSec:       120,
+		LFSThresholdMB:        1,
+		MaxFileMB:             50,
+		OversizedPolicy:       OversizedPolicyBlock,
+		SyncMode:              SyncModeTwoWay,
+		CommitMessageTemplate: DefaultCommitMessageTemplate,
 		LFSExtensions: []string{
 			".png", ".jpg", ".jpeg", ".webp", ".gif",
 			".pdf", ".zip", ".xlsx", ".docx", ".pptx",
@@ -135,6 +153,12 @@ func (c Config) EffectiveFor(repo RepoConfig) Config {
 	if p := strings.TrimSpace(repo.OversizedPolicy); p != "" {
 		eff.OversizedPolicy = strings.ToLower(p)
 	}
+	if m := strings.TrimSpace(repo.SyncMode); m != "" {
+		eff.SyncMode = strings.ToLower(m)
+	}
+	if tpl := strings.TrimSpace(repo.CommitMessageTemplate); tpl != "" {
+		eff.CommitMessageTemplate = tpl
+	}
 	eff.IgnoreGlobs = mergeUniqueStrings(c.IgnoreGlobs, repo.ExtraIgnoreGlobs)
 	eff.LFSExtensions = append([]string(nil), c.LFSExtensions...)
 	eff.Repos = nil
@@ -151,7 +175,17 @@ func Validate(c *Config) error {
 	}
 	c.OversizedPolicy = strings.ToLower(strings.TrimSpace(c.OversizedPolicy))
 
-	if err := validateTunables(c.DebounceSec, c.MaxWaitSec, c.MinPushIntervalSec, c.PullIntervalSec, c.LFSThresholdMB, c.MaxFileMB, c.OversizedPolicy, ""); err != nil {
+	if strings.TrimSpace(c.SyncMode) == "" {
+		c.SyncMode = SyncModeTwoWay
+	}
+	c.SyncMode = strings.ToLower(strings.TrimSpace(c.SyncMode))
+
+	if strings.TrimSpace(c.CommitMessageTemplate) == "" {
+		c.CommitMessageTemplate = DefaultCommitMessageTemplate
+	}
+	c.CommitMessageTemplate = strings.TrimSpace(c.CommitMessageTemplate)
+
+	if err := validateTunables(c.DebounceSec, c.MaxWaitSec, c.MinPushIntervalSec, c.PullIntervalSec, c.LFSThresholdMB, c.MaxFileMB, c.OversizedPolicy, c.SyncMode, c.CommitMessageTemplate, ""); err != nil {
 		return err
 	}
 
@@ -179,16 +213,24 @@ func Validate(c *Config) error {
 		if strings.TrimSpace(r.OversizedPolicy) != "" {
 			r.OversizedPolicy = strings.ToLower(strings.TrimSpace(r.OversizedPolicy))
 		}
+		if strings.TrimSpace(r.SyncMode) != "" {
+			r.SyncMode = strings.ToLower(strings.TrimSpace(r.SyncMode))
+		}
+		if strings.TrimSpace(r.CommitMessageTemplate) != "" {
+			r.CommitMessageTemplate = strings.TrimSpace(r.CommitMessageTemplate)
+		}
+		r.PreCommitHook = strings.TrimSpace(r.PreCommitHook)
+		r.PostPullHook = strings.TrimSpace(r.PostPullHook)
 		eff := c.EffectiveFor(*r)
 		prefix := fmt.Sprintf("repos[%d] (%s): ", i, r.DisplayName())
-		if err := validateTunables(eff.DebounceSec, eff.MaxWaitSec, eff.MinPushIntervalSec, eff.PullIntervalSec, eff.LFSThresholdMB, eff.MaxFileMB, eff.OversizedPolicy, prefix); err != nil {
+		if err := validateTunables(eff.DebounceSec, eff.MaxWaitSec, eff.MinPushIntervalSec, eff.PullIntervalSec, eff.LFSThresholdMB, eff.MaxFileMB, eff.OversizedPolicy, eff.SyncMode, eff.CommitMessageTemplate, prefix); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateTunables(debounce, maxWait, minPush, pull, lfsThreshold, maxFile int, policy, prefix string) error {
+func validateTunables(debounce, maxWait, minPush, pull, lfsThreshold, maxFile int, policy, syncMode, commitTpl, prefix string) error {
 	if debounce < 3 {
 		return fmt.Errorf("%sdebounce_sec must be >= 3 (got %d)", prefix, debounce)
 	}
@@ -209,6 +251,12 @@ func validateTunables(debounce, maxWait, minPush, pull, lfsThreshold, maxFile in
 	}
 	if policy != OversizedPolicyBlock && policy != OversizedPolicySkip {
 		return fmt.Errorf("%soversized_policy must be %q or %q (got %q)", prefix, OversizedPolicyBlock, OversizedPolicySkip, policy)
+	}
+	if syncMode != SyncModeTwoWay && syncMode != SyncModePullOnly && syncMode != SyncModePushOnly {
+		return fmt.Errorf("%ssync_mode must be %q, %q, or %q (got %q)", prefix, SyncModeTwoWay, SyncModePullOnly, SyncModePushOnly, syncMode)
+	}
+	if err := ValidateCommitMessageTemplate(commitTpl); err != nil {
+		return fmt.Errorf("%s%w", prefix, err)
 	}
 	return nil
 }
@@ -367,6 +415,9 @@ func (c *Config) AddRepo(repo RepoConfig) error {
 			existing.Paused = repo.Paused
 			if repo.Name != "" {
 				existing.Name = repo.Name
+			}
+			if strings.TrimSpace(repo.SyncMode) != "" {
+				existing.SyncMode = strings.ToLower(strings.TrimSpace(repo.SyncMode))
 			}
 			c.Repos[i] = existing
 			return nil

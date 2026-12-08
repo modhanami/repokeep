@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -197,5 +198,88 @@ func TestCLIConfigOperations(t *testing.T) {
 	}
 	if cfg.Repos[0].MaxFileMB != nil || cfg.Repos[0].OversizedPolicy != "" {
 		t.Fatalf("expected repo overrides cleared, got %+v", cfg.Repos[0])
+	}
+
+	// Atomic multi-key SetValues: valid batch succeeds.
+	if err := SetValues(&cfg, "vault", [][2]string{
+		{"debounce_sec", "6"},
+		{"oversized_policy", "skip"},
+		{"max_file_mb", "75"},
+	}); err != nil {
+		t.Fatalf("SetValues batch failed: %v", err)
+	}
+	if cfg.Repos[0].DebounceSec == nil || *cfg.Repos[0].DebounceSec != 6 || cfg.Repos[0].OversizedPolicy != "skip" || *cfg.Repos[0].MaxFileMB != 75 {
+		t.Fatalf("unexpected repo after SetValues: %+v", cfg.Repos[0])
+	}
+
+	// Atomic multi-key SetValues: invalid pair rolls back entire batch.
+	if err := SetValues(&cfg, "vault", [][2]string{
+		{"max_file_mb", "200"},
+		{"debounce_sec", "1"}, // invalid (< 3)
+	}); err == nil {
+		t.Fatal("expected SetValues batch with invalid debounce_sec to fail")
+	}
+	if *cfg.Repos[0].MaxFileMB != 75 {
+		t.Fatalf("expected rollback on failed SetValues batch, got max_file_mb=%d", *cfg.Repos[0].MaxFileMB)
+	}
+}
+
+func TestRepoLocalConfigPrecedenceAndValidation(t *testing.T) {
+	repoDir := t.TempDir()
+	localContent := `
+debounce_sec = 7
+max_file_mb = 80
+oversized_policy = "skip"
+auto_lfs = false
+extra_ignore_globs = ["*.cache"]
+`
+	if err := os.WriteFile(filepath.Join(repoDir, RepoConfigFileName), []byte(localContent), 0o644); err != nil {
+		t.Fatalf("write .repokeep.toml: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	localDebounceOverride := 4
+	if err := cfg.AddRepo(RepoConfig{
+		Name:             "notes",
+		Path:             repoDir,
+		DebounceSec:      &localDebounceOverride, // overrides .repokeep.toml (7)
+		ExtraIgnoreGlobs: []string{"*.bak"},
+	}); err != nil {
+		t.Fatalf("AddRepo: %v", err)
+	}
+
+	eff, autoLFS, hasLocal, err := cfg.ResolveEffective(cfg.Repos[0])
+	if err != nil {
+		t.Fatalf("ResolveEffective: %v", err)
+	}
+	if !hasLocal {
+		t.Fatal("expected hasLocal=true")
+	}
+	// Precedence: config.toml per-repo (4) > .repokeep.toml (7) > global (10)
+	if eff.DebounceSec != 4 {
+		t.Fatalf("expected debounce_sec=4 (repo override), got %d", eff.DebounceSec)
+	}
+	// From .repokeep.toml
+	if eff.MaxFileMB != 80 || eff.OversizedPolicy != OversizedPolicySkip || autoLFS {
+		t.Fatalf("expected .repokeep.toml overrides applied, got max=%d policy=%q autoLFS=%v", eff.MaxFileMB, eff.OversizedPolicy, autoLFS)
+	}
+	// Verify GetValueWithSource reports exact tier
+	if v, src, err := GetValueWithSource(cfg, "notes", "debounce_sec"); err != nil || v != 4 || src != "repo" {
+		t.Fatalf("debounce_sec source: v=%v src=%q err=%v", v, src, err)
+	}
+	if v, src, err := GetValueWithSource(cfg, "notes", "oversized_policy"); err != nil || v != "skip" || src != RepoConfigFileName {
+		t.Fatalf("oversized_policy source: v=%v src=%q err=%v", v, src, err)
+	}
+	if v, src, err := GetValueWithSource(cfg, "notes", "pull_interval_sec"); err != nil || v != 120 || src != "inherited" {
+		t.Fatalf("pull_interval_sec source: v=%v src=%q err=%v", v, src, err)
+	}
+
+	// Disallowed structural keys in .repokeep.toml must fail.
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, RepoConfigFileName), []byte("branch = \"dev\"\n"), 0o644); err != nil {
+		t.Fatalf("write bad .repokeep.toml: %v", err)
+	}
+	if _, _, err := LoadRepoLocal(badDir); err == nil {
+		t.Fatal("expected disallowed key 'branch' in .repokeep.toml to fail")
 	}
 }

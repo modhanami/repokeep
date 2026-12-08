@@ -245,3 +245,35 @@ func TestSyncOnceBrandNewUnpushedRepo(t *testing.T) {
 		t.Fatalf("expected initial push to succeed, got %+v err=%v", repPush, err)
 	}
 }
+
+func TestSyncOnceHonorsRepoLocalConfigFile(t *testing.T) {
+	ctx := context.Background()
+	_, cloneA, _, r := setupTwoClones(t)
+
+	// Configure skip policy and 2 MB cap via committed .repokeep.toml inside the repo.
+	if err := os.WriteFile(filepath.Join(cloneA, config.RepoConfigFileName), []byte("max_file_mb = 2\noversized_policy = \"skip\"\n"), 0o644); err != nil {
+		t.Fatalf("write .repokeep.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneA, "ok.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write ok.md: %v", err)
+	}
+	huge := make([]byte, 2*1024*1024+16)
+	if err := os.WriteFile(filepath.Join(cloneA, "huge.bin"), huge, 0o644); err != nil {
+		t.Fatalf("write huge.bin: %v", err)
+	}
+
+	s := New(r)
+	cfg := config.DefaultConfig() // global default is "block" / 50 MB
+	repo := config.RepoConfig{Path: cloneA, Branch: "main", Remote: "origin"}
+
+	rep, err := s.SyncOnce(ctx, repo, cfg)
+	if err != nil {
+		t.Fatalf("SyncOnce with .repokeep.toml failed: %v", err)
+	}
+	if rep.State != StateSynced || !rep.Pushed {
+		t.Fatalf("expected StateSynced + Pushed, got %+v", rep)
+	}
+	if len(rep.SkippedOversized) != 1 || rep.SkippedOversized[0] != "huge.bin" {
+		t.Fatalf("expected huge.bin skipped via .repokeep.toml, got %+v", rep.SkippedOversized)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -48,21 +49,29 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 					if err != nil {
 						return err
 					}
+					eff, _, hasLocal, effErr := cfg.ResolveEffective(*repo)
+					if effErr != nil {
+						eff = cfg.EffectiveFor(*repo)
+					}
 					if opts.jsonOut {
 						return printJSON(map[string]any{
-							"repo":      repo,
-							"effective": cfg.EffectiveFor(*repo),
+							"repo":             repo,
+							"has_local_config": hasLocal,
+							"effective":        eff,
 						})
 					}
 					fmt.Printf("Repo: %s (%s)\n", repo.DisplayName(), repo.Path)
+					if hasLocal {
+						if effErr != nil {
+							fmt.Printf("Local config: %s (INVALID: %v)\n", config.RepoConfigFileName, effErr)
+						} else {
+							fmt.Printf("Local config: %s (loaded)\n", config.RepoConfigFileName)
+						}
+					}
 					tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 					fmt.Fprintln(tw, "KEY\tVALUE\tSOURCE")
 					for _, spec := range config.RepoKeys() {
-						val, isSet, _ := config.GetValue(cfg, repoTarget, spec.Name)
-						src := "inherited"
-						if isSet {
-							src = "repo"
-						}
+						val, src, _ := config.GetValueWithSource(cfg, repoTarget, spec.Name)
 						fmt.Fprintf(tw, "%s\t%s\t%s\n", spec.Name, formatConfigVal(val), src)
 					}
 					return tw.Flush()
@@ -106,25 +115,53 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			},
 		},
 		&cobra.Command{
-			Use:   "set <key> <value>",
-			Short: "Set a global or per-repo config key and reload the daemon",
-			Args:  cobra.ExactArgs(2),
+			Use:   "set <key=value>... | <key> <value>",
+			Short: "Set one or more global or per-repo config keys and reload the daemon",
+			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
+				pairs, err := parseSetPairs(args)
+				if err != nil {
+					return err
+				}
 				cfgPath, cfg, err := loadConfig(opts)
 				if err != nil {
 					return err
 				}
-				if err := config.SetValue(&cfg, repoTarget, args[0], args[1]); err != nil {
+				if err := config.SetValues(&cfg, repoTarget, pairs); err != nil {
 					return err
 				}
 				if err := config.Save(cfgPath, cfg); err != nil {
 					return err
 				}
 				notifyReloadBestEffort(cmd.Context(), cfgPath)
-				if repoTarget != "" {
-					fmt.Printf("set [%s] %s = %s\n", repoTarget, args[0], args[1])
-				} else {
-					fmt.Printf("set %s = %s\n", args[0], args[1])
+				for _, p := range pairs {
+					if repoTarget != "" {
+						fmt.Printf("set [%s] %s = %s\n", repoTarget, p[0], p[1])
+					} else {
+						fmt.Printf("set %s = %s\n", p[0], p[1])
+					}
+					if strings.EqualFold(strings.TrimSpace(p[0]), "commit_message_template") {
+						host, _ := os.Hostname()
+						if host == "" {
+							host = "laptop"
+						}
+						repoName := "notes"
+						branch := "main"
+						if repoTarget != "" {
+							if _, r, err := cfg.FindRepo(repoTarget); err == nil {
+								repoName = r.DisplayName()
+								branch = r.Branch
+							}
+						}
+						sample := config.RenderCommitMessage(p[1], config.CommitTemplateData{
+							Host:   strings.ToLower(host),
+							Repo:   repoName,
+							Branch: branch,
+							Files:  []string{"notes/todo.md", "assets/arch.png"},
+							Now:    time.Now(),
+						})
+						fmt.Printf("  preview: %s\n", sample)
+					}
 				}
 				return nil
 			},
@@ -251,6 +288,21 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 	)
 
 	return cmd
+}
+
+func parseSetPairs(args []string) ([][2]string, error) {
+	if len(args) == 2 && !strings.Contains(args[0], "=") {
+		return [][2]string{{args[0], args[1]}}, nil
+	}
+	pairs := make([][2]string, 0, len(args))
+	for _, arg := range args {
+		eq := strings.IndexByte(arg, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("expected key=value (got %q); use `repokeep config set key value` or `repokeep config set k1=v1 k2=v2`", arg)
+		}
+		pairs = append(pairs, [2]string{arg[:eq], arg[eq+1:]})
+	}
+	return pairs, nil
 }
 
 func formatConfigVal(v any) string {

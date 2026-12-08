@@ -31,25 +31,18 @@ func newRootCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(cfg.Repos) == 0 && !opts.jsonOut {
-				fmt.Println("repokeep - automatic background Git + Git LFS folder sync")
-				fmt.Println()
-				fmt.Println("No repositories registered yet. Quick start:")
-				fmt.Println("  repokeep add .                 Register the current Git repo and start syncing")
-				fmt.Println("  repokeep config show           View effective settings")
-				fmt.Println("  repokeep doctor                Verify git, git-lfs, and login service")
-				fmt.Println()
-				fmt.Printf("Config: %s\n", cfgPath)
-				fmt.Println("Run `repokeep help` for all commands.")
-				return nil
+			if opts.jsonOut {
+				return runStatusOnce(cmd.Context(), opts, false)
+			}
+			if len(cfg.Repos) == 0 {
+				fmt.Printf("No repositories registered yet (config: %s).\n\n", cfgPath)
+				return cmd.Help()
 			}
 			if err := runStatusOnce(cmd.Context(), opts, false); err != nil {
 				return err
 			}
-			if !opts.jsonOut {
-				fmt.Println("\nTip: run `repokeep status -w` for live updates, `repokeep logs -f` to tail logs, or `repokeep help` for all commands.")
-			}
-			return nil
+			fmt.Println()
+			return cmd.Help()
 		},
 	}
 

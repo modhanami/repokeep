@@ -36,6 +36,7 @@ type Options struct {
 	MaxFileMB       int
 	OversizedPolicy string
 	AutoLFS         *bool
+	DryRun          bool
 	Extensions      []string
 	IgnoreGlobs     []string
 }
@@ -159,6 +160,15 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 
 	if len(toAppend) == 0 {
 		return Outcome{SkippedOversized: skippedOversized}, nil
+	}
+
+	if opts.DryRun {
+		return Outcome{
+			AttributesUpdated: false,
+			AddedRules:        toAppend,
+			TrackedFiles:      tracked,
+			SkippedOversized:  skippedOversized,
+		}, nil
 	}
 
 	var b strings.Builder

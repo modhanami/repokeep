@@ -230,6 +230,12 @@ func (r *Runner) ConfigGet(ctx context.Context, dir, key string) (string, error)
 	return strings.TrimSpace(res.Stdout), nil
 }
 
+// ConfigSetGlobal sets a global git config key (`git config --global <key> <value>`).
+func (r *Runner) ConfigSetGlobal(ctx context.Context, key, value string) error {
+	_, err := r.Run(ctx, "", r.LocalTimeout, "config", "--global", key, value)
+	return err
+}
+
 // IsLFSInstalledLocal reports whether git-lfs hooks or local filters are configured in dir.
 func (r *Runner) IsLFSInstalledLocal(ctx context.Context, dir string) bool {
 	if val, err := r.ConfigGet(ctx, dir, "filter.lfs.clean"); err == nil && val != "" {
