@@ -1,0 +1,62 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+tone_instructions: "Be concise, direct, and focus on real bugs, data-loss risks, concurrency issues, and Windows/macOS portability. Skip style nitpicks."
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  review_status: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!assets/**"
+    - "!internal/tray/assets/**"
+    - "!go.sum"
+    - "!**/*.exe"
+    - "!**/*.png"
+    - "!**/*.ico"
+
+  path_instructions:
+    - path: "**/*.go"
+      instructions: |
+        This is a cross-platform Go 1.23 daemon and CLI targeting macOS and Windows.
+        Check for:
+        - Proper error wrapping/handling and zero silent error drops.
+        - Resource cleanup (files, timers, watchers, connections, goroutines) to prevent leaks.
+        - Cross-platform path handling (`filepath` vs slash-separated git/glob paths) and Windows file-locking/CRLF edge cases.
+    - path: "internal/{gitexec,syncer,lfsguard}/**/*.go"
+      instructions: |
+        Safety-critical Git and Git LFS sync paths. Strictly verify:
+        - No risk of data loss during `pull --rebase`, conflict-branch fallback, or `.gitattributes` updates.
+        - External `git`/`git-lfs` invocations preserve non-interactive flags (`GIT_TERMINAL_PROMPT=0`), hidden Windows consoles, and safe argument passing (no `--` / flag injection from filenames).
+        - Oversized file (`max_file_mb`) and `oversized_policy` (`block` vs `skip`) enforcement cannot be bypassed accidentally.
+    - path: "internal/{daemon,watcher,ipc}/**/*.go"
+      instructions: |
+        Check carefully for race conditions, deadlocks, debounce/max-wait/cooldown timer leaks, and clean shutdown on context cancellation.
+        Verify Unix socket (macOS) and Windows named pipe IPC parity and cleanup on crash or restart.
+    - path: "internal/{service,tray}/**/*.go"
+      instructions: |
+        Ensure OS-specific files (`_darwin.go`, `_windows.go`, `_other.go`) keep matching exported signatures and build constraints so both macOS and Windows builds succeed.
+    - path: "cmd/repokeep/**/*.go"
+      instructions: |
+        Verify CLI UX consistency: flags, exit codes, error messages, and `--json` output compatibility on inspection commands.
+
+  tools:
+    golangci-lint:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+
+chat:
+  auto_reply: true
