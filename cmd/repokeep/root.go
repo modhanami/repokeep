@@ -51,23 +51,51 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().BoolVar(&opts.noColor, "no-color", false, "disable ANSI color output")
 	root.PersistentFlags().BoolVarP(&opts.verbose, "verbose", "v", false, "verbose output")
 
-	root.AddCommand(
+	const (
+		groupRepos   = "repos"
+		groupObserve = "observe"
+		groupConfig  = "config"
+		groupDaemon  = "daemon"
+	)
+
+	root.AddGroup(
+		&cobra.Group{ID: groupRepos, Title: "Repositories & Sync:"},
+		&cobra.Group{ID: groupObserve, Title: "Observability & Diagnostics:"},
+		&cobra.Group{ID: groupConfig, Title: "Configuration & Conflicts:"},
+		&cobra.Group{ID: groupDaemon, Title: "Daemon, Service & Shell:"},
+	)
+	root.SetCompletionCommandGroupID(groupDaemon)
+
+	addGrouped := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			root.AddCommand(c)
+		}
+	}
+
+	addGrouped(groupRepos,
 		newAddCmd(opts),
 		newRemoveCmd(opts),
-		newStatusCmd(opts),
-		newLogsCmd(opts),
 		newPauseCmd(opts),
 		newResumeCmd(opts),
 		newSyncCmd(opts),
+	)
+	addGrouped(groupObserve,
+		newStatusCmd(opts),
+		newLogsCmd(opts),
+		newDoctorCmd(opts),
+		newVersionCmd(opts),
+	)
+	addGrouped(groupConfig,
 		newConfigCmd(opts),
 		newConflictsCmd(opts),
-		newDoctorCmd(opts),
-		newDaemonCmd(opts),
+	)
+	addGrouped(groupDaemon,
 		newStartCmd(opts),
 		newStopCmd(opts),
 		newRestartCmd(opts),
+		newDaemonCmd(opts),
 		newServiceCmd(opts),
-		newVersionCmd(opts),
 	)
 
 	return root
