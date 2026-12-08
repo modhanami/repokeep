@@ -1,0 +1,8 @@
+/repokeep
+/repokeep.exe
+/repokeep.exe~
+dist/
+*.test
+*.out
+.DS_Store
+Thumbs.db
