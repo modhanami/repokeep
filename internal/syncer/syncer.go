@@ -260,7 +260,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 	if behind > 0 {
 		pullRes, err := s.Git.PullRebase(ctx, repo.Path, repo.Remote, repo.Branch)
 		if err != nil {
-			if gitexec.IsNetworkError(pullRes.Stderr) {
+			op, _ := s.Git.InProgressOperation(ctx, repo.Path)
+			if op != "rebase" && gitexec.IsNetworkError(pullRes.Stderr) {
 				report.State = StateOffline
 				report.Message = "offline: pull failed"
 				return report, err

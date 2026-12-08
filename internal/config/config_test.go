@@ -97,7 +97,7 @@ paused = false
 	if err != nil {
 		t.Fatalf("UnmarshalTOML failed: %v", err)
 	}
-	if len(parsed.Repos) != 1 || !strings.HasSuffix(filepath.ToSlash(parsed.Repos[0].Path), "Users/me/notes-work") {
+	if len(parsed.Repos) != 1 || strings.ReplaceAll(parsed.Repos[0].Path, `\`, "/") != "C:/Users/me/notes-work" {
 		t.Fatalf("unexpected parsed Windows path: %+v", parsed.Repos)
 	}
 

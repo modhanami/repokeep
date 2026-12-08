@@ -114,8 +114,14 @@ func TestIsNetworkError(t *testing.T) {
 	if !IsNetworkError("error: RPC failed; HTTP 503 curl 22") {
 		t.Fatal("expected HTTP 503 to classify as network error")
 	}
+	if !IsNetworkError("fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 502") {
+		t.Fatal("expected returned error 502 to classify as network error")
+	}
 	if IsNetworkError("remote: Repository not found.") {
 		t.Fatal("did not expect auth/not-found error to classify as network error")
+	}
+	if IsNetworkError("From /var/folders/T/Test1503008451/remote\nerror: could not apply a18c630... sync(win): 1 file (proxy-ssl-tls.md)") {
+		t.Fatal("did not expect rebase conflict mentioning 503/proxy/ssl/tls in path or filename to classify as network error")
 	}
 }
 
