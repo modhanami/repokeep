@@ -2,8 +2,10 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,8 +24,12 @@ type Scheduler struct {
 	Debounce        time.Duration
 	MaxWait         time.Duration
 	MinPushInterval time.Duration
+	Now             func() time.Time
 
 	events chan struct{}
+
+	coolMu      sync.Mutex
+	lastSyncEnd time.Time
 }
 
 // NewScheduler constructs a Scheduler with sane fallback durations.
@@ -41,8 +47,45 @@ func NewScheduler(debounce, maxWait, minPushInterval time.Duration) *Scheduler {
 		Debounce:        debounce,
 		MaxWait:         maxWait,
 		MinPushInterval: minPushInterval,
+		Now:             time.Now,
 		events:          make(chan struct{}, 1),
 	}
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// RecordSyncEnd records the completion time of a sync run so both watcher and
+// periodic sync paths enforce MinPushInterval consistently.
+func (s *Scheduler) RecordSyncEnd(t time.Time) {
+	s.coolMu.Lock()
+	if t.After(s.lastSyncEnd) {
+		s.lastSyncEnd = t
+	}
+	s.coolMu.Unlock()
+}
+
+// LastSyncEnd returns the most recent recorded sync completion timestamp.
+func (s *Scheduler) LastSyncEnd() time.Time {
+	s.coolMu.Lock()
+	defer s.coolMu.Unlock()
+	return s.lastSyncEnd
+}
+
+// CanRunPeriodic reports whether MinPushInterval has elapsed since the last sync.
+func (s *Scheduler) CanRunPeriodic(now time.Time) bool {
+	if s.MinPushInterval <= 0 {
+		return true
+	}
+	last := s.LastSyncEnd()
+	if last.IsZero() {
+		return true
+	}
+	return !now.Before(last.Add(s.MinPushInterval))
 }
 
 // NotifyChange signals that at least one file changed in the watched repo.
@@ -56,12 +99,11 @@ func (s *Scheduler) NotifyChange() {
 // Run loops until ctx is canceled, invoking onTrigger according to the configured timers.
 func (s *Scheduler) Run(ctx context.Context, onTrigger func(context.Context)) {
 	var (
-		dirty       bool
-		firstDirty  time.Time
-		lastEvent   time.Time
-		lastSyncEnd time.Time
-		timer       *time.Timer
-		timerC      <-chan time.Time
+		dirty      bool
+		firstDirty time.Time
+		lastEvent  time.Time
+		timer      *time.Timer
+		timerC     <-chan time.Time
 	)
 
 	stopTimer := func() {
@@ -87,13 +129,14 @@ func (s *Scheduler) Run(ctx context.Context, onTrigger func(context.Context)) {
 		if maxAt.Before(target) {
 			target = maxAt
 		}
+		lastSyncEnd := s.LastSyncEnd()
 		if !lastSyncEnd.IsZero() && s.MinPushInterval > 0 {
 			coolAt := lastSyncEnd.Add(s.MinPushInterval)
 			if coolAt.After(target) {
 				target = coolAt
 			}
 		}
-		wait := time.Until(target)
+		wait := target.Sub(now)
 		if wait < 0 {
 			wait = 0
 		}
@@ -108,7 +151,7 @@ func (s *Scheduler) Run(ctx context.Context, onTrigger func(context.Context)) {
 		case <-ctx.Done():
 			return
 		case <-s.events:
-			now := time.Now()
+			now := s.now()
 			if !dirty {
 				dirty = true
 				firstDirty = now
@@ -121,16 +164,23 @@ func (s *Scheduler) Run(ctx context.Context, onTrigger func(context.Context)) {
 			if !dirty {
 				continue
 			}
+			now := s.now()
+			if !s.CanRunPeriodic(now) {
+				armTimer(now)
+				continue
+			}
 			dirty = false
 			onTrigger(ctx)
-			lastSyncEnd = time.Now()
+			s.RecordSyncEnd(s.now())
 		}
 	}
 }
 
-// PollBackend is a stdlib-only polling FSBackend used until fsnotify is wired.
+// PollBackend is a stdlib-only polling FSBackend used as a fallback when fsnotify is unavailable.
 type PollBackend struct {
 	Interval time.Duration
+	// OnError is optionally invoked on transient scan failures.
+	OnError func(error)
 }
 
 // Watch polls root for file additions, modifications, and deletions (excluding .git).
@@ -148,17 +198,18 @@ func (p PollBackend) Watch(ctx context.Context, root string, onEvent func()) err
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var mu sync.Mutex
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			mu.Lock()
 			snap, err := snapshotTree(root)
-			mu.Unlock()
 			if err != nil {
-				continue
+				if p.OnError != nil {
+					p.OnError(err)
+					continue
+				}
+				return err
 			}
 			if snap != lastSnap {
 				lastSnap = snap
@@ -172,6 +223,15 @@ func snapshotTree(root string) (string, error) {
 	var lines []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if p == root {
+				return fmt.Errorf("walk poll root %s: %w", p, err)
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("walk poll path %s: %w", p, err)
+		}
+		if d == nil {
 			return nil
 		}
 		if d.IsDir() && d.Name() == ".git" {
@@ -182,11 +242,14 @@ func snapshotTree(root string) (string, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
-			return nil
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat poll path %s: %w", p, err)
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
-			return nil
+			return fmt.Errorf("relative poll path %s: %w", p, err)
 		}
 		lines = append(lines, fmt.Sprintf("%s|%d|%d", filepath.ToSlash(rel), info.Size(), info.ModTime().UnixNano()))
 		return nil

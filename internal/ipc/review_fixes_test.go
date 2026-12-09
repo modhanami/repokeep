@@ -1,0 +1,118 @@
+package ipc
+
+import (
+	"context"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modhanami/repokeep/internal/logging"
+)
+
+type reviewFakeHandler struct {
+	logger *logging.Logger
+}
+
+func (f *reviewFakeHandler) Ping() PingResponse                            { return PingResponse{PID: 1} }
+func (f *reviewFakeHandler) Status(context.Context) StatusResponse         { return StatusResponse{} }
+func (f *reviewFakeHandler) Sync(context.Context, string) (SyncResponse, error) { return SyncResponse{}, nil }
+func (f *reviewFakeHandler) Reload() (ActionResponse, error)               { return ActionResponse{OK: true}, nil }
+func (f *reviewFakeHandler) SetPaused(string, bool) (ActionResponse, error) { return ActionResponse{OK: true}, nil }
+func (f *reviewFakeHandler) Shutdown()                                     {}
+func (f *reviewFakeHandler) Logger() *logging.Logger                       { return f.logger }
+
+func TestReviewFixesIPC(t *testing.T) {
+	t.Run("Invalid JSON rejected with 400 before dispatching handler", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		logger, _ := logging.New("", nil)
+		defer logger.Close()
+
+		h := &reviewFakeHandler{logger: logger}
+		srv, err := NewServer(cfgPath, h)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		go func() { _ = srv.Serve() }()
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = srv.Close(ctx)
+		}()
+
+		c := NewClient(cfgPath)
+		for _, path := range []string{"/sync", "/pause", "/resume"} {
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://repokeep.local"+path, strings.NewReader(`{"target":123}`))
+			if err != nil {
+				t.Fatalf("NewRequest %s: %v", path, err)
+			}
+			resp, err := c.httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("Do %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s invalid JSON status = %d, want 400", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("Close stops active follow-log stream promptly", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		logger, _ := logging.New("", nil)
+		defer logger.Close()
+
+		srv, err := NewServer(cfgPath, &reviewFakeHandler{logger: logger})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		go func() { _ = srv.Serve() }()
+
+		c := NewClient(cfgPath)
+		streamDone := make(chan error, 1)
+		streamReady := make(chan struct{})
+		logger.Info("r", "seed")
+		go func() {
+			streamDone <- c.StreamLogs(context.Background(), 10, func(logging.Entry) {
+				select {
+				case <-streamReady:
+				default:
+					close(streamReady)
+				}
+			})
+		}()
+
+		select {
+		case <-streamReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for log stream to start")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- srv.Close(context.Background())
+		}()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close hung with active follow-log stream")
+		}
+		<-streamDone
+	})
+
+	t.Run("Close before Serve releases listener cleanly", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		srv, err := NewServer(cfgPath, &reviewFakeHandler{})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := srv.Close(context.Background()); err != nil {
+			t.Fatalf("Close before Serve: %v", err)
+		}
+	})
+}

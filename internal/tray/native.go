@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,6 +50,7 @@ type repoSlot struct {
 // NativeUI runs a macOS/Windows system tray icon and native OS notifications.
 type NativeUI struct {
 	mu           sync.Mutex
+	autoStartMu  sync.Mutex
 	ready        bool
 	closed       bool
 	repos        []RepoMenuSpec
@@ -80,9 +82,29 @@ func (n *NativeUI) SyncRepos(repos []RepoMenuSpec) {
 
 // Run blocks on the main OS thread running the native tray loop until quit or ctx cancel.
 func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb NativeCallbacks) {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	n.mu.Lock()
 	n.repos = append([]RepoMenuSpec(nil), initialRepos...)
 	n.mu.Unlock()
+
+	openWithFallback := func(label, target string) {
+		_, err := os.Stat(target)
+		if err == nil {
+			if openErr := openTextFile(target); openErr != nil {
+				_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s: %v", label, openErr))
+			}
+			return
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			_ = n.Notify("repokeep open error", fmt.Sprintf("could not inspect %s: %v", label, err))
+			return
+		}
+		if openErr := openPath(filepath.Dir(target)); openErr != nil {
+			_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s directory: %v", label, openErr))
+		}
+	}
 
 	onReady := func() {
 		systray.SetIcon(IconBytes(ColorGreen))
@@ -117,7 +139,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 			go func(sl *repoSlot) {
 				for {
 					select {
-					case <-ctx.Done():
+					case <-runCtx.Done():
 						return
 					case <-sl.syncBtn.ClickedCh:
 						n.mu.Lock()
@@ -138,7 +160,11 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 						p := sl.repoPath
 						n.mu.Unlock()
 						if p != "" {
-							go func(dir string) { _ = openPath(dir) }(p)
+							go func(dir string) {
+								if err := openPath(dir); err != nil {
+									_ = n.Notify("repokeep open error", fmt.Sprintf("could not open folder %s: %v", dir, err))
+								}
+							}(p)
 						}
 					}
 				}
@@ -171,7 +197,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 		go func() {
 			for {
 				select {
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					n.Quit()
 					return
 				case <-syncAllItem.ClickedCh:
@@ -183,7 +209,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 						go func() {
 							paused := cb.OnTogglePauseAll()
 							n.mu.Lock()
-							if n.pauseAllItem != nil {
+							if n.pauseAllItem != nil && !n.closed {
 								if paused {
 									n.pauseAllItem.SetTitle("Resume All")
 								} else {
@@ -195,10 +221,18 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 					}
 				case <-autoStartItem.ClickedCh:
 					if cb.OnToggleAutoStart != nil {
-						enable := !autoStartItem.Checked()
-						go func(want bool) {
+						go func() {
+							n.autoStartMu.Lock()
+							defer n.autoStartMu.Unlock()
+							want := !autoStartItem.Checked()
 							if err := cb.OnToggleAutoStart(want); err != nil {
 								_ = n.Notify("repokeep auto-start error", err.Error())
+								return
+							}
+							n.mu.Lock()
+							closed := n.closed
+							n.mu.Unlock()
+							if closed {
 								return
 							}
 							if want {
@@ -206,27 +240,15 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 							} else {
 								autoStartItem.Uncheck()
 							}
-						}(enable)
+						}()
 					}
 				case <-openConfigItem.ClickedCh:
 					if cb.ConfigPath != "" {
-						go func() {
-							if _, err := os.Stat(cb.ConfigPath); err == nil {
-								_ = openTextFile(cb.ConfigPath)
-							} else {
-								_ = openPath(filepath.Dir(cb.ConfigPath))
-							}
-						}()
+						go openWithFallback("config", cb.ConfigPath)
 					}
 				case <-openLogsItem.ClickedCh:
 					if cb.LogPath != "" {
-						go func() {
-							if _, err := os.Stat(cb.LogPath); err == nil {
-								_ = openTextFile(cb.LogPath)
-							} else {
-								_ = openPath(filepath.Dir(cb.LogPath))
-							}
-						}()
+						go openWithFallback("logs", cb.LogPath)
 					}
 				case <-quitItem.ClickedCh:
 					n.Quit()
@@ -240,6 +262,7 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 		n.mu.Lock()
 		n.closed = true
 		n.mu.Unlock()
+		runCancel()
 		if cb.OnQuit != nil {
 			cb.OnQuit()
 		}
@@ -352,15 +375,35 @@ func (n *NativeUI) refreshReposLocked() {
 	}
 }
 
+func (n *NativeUI) aggregateStatusLocked() (Color, string) {
+	if len(n.repos) == 0 {
+		return ColorGrey, "repokeep (0 repos)"
+	}
+	agg := ColorGreen
+	tooltip := "repokeep: synced"
+	for _, r := range n.repos {
+		snap, ok := n.snapshots[r.Path]
+		if !ok {
+			if r.Paused && colorPriority(ColorGrey) > colorPriority(agg) {
+				agg = ColorGrey
+				tooltip = "repokeep: paused"
+			}
+			continue
+		}
+		if colorPriority(snap.Color) > colorPriority(agg) {
+			agg = snap.Color
+			tooltip = fmt.Sprintf("repokeep: %s", snap.Message)
+		}
+	}
+	return agg, tooltip
+}
+
 func (n *NativeUI) refreshLocked() {
 	if len(n.repos) == 0 {
 		systray.SetIcon(IconBytes(ColorGrey))
 		systray.SetTooltip("repokeep (0 repos)")
 		return
 	}
-
-	agg := ColorGreen
-	tooltip := "repokeep: synced"
 
 	for _, sl := range n.slots {
 		if sl.repoPath == "" {
@@ -371,10 +414,6 @@ func (n *NativeUI) refreshLocked() {
 			if sl.paused {
 				sl.parent.SetTitle(fmt.Sprintf("%s: paused", sl.repoName))
 				sl.status.SetTitle("Status: paused")
-				if colorPriority(ColorGrey) > colorPriority(agg) {
-					agg = ColorGrey
-					tooltip = "repokeep: paused"
-				}
 			} else {
 				sl.parent.SetTitle(fmt.Sprintf("%s: starting", sl.repoName))
 				sl.status.SetTitle("Status: starting")
@@ -388,13 +427,9 @@ func (n *NativeUI) refreshLocked() {
 			ts = " (" + snap.UpdatedAt.Format("15:04:05") + ")"
 		}
 		sl.status.SetTitle(fmt.Sprintf("Status: %s%s", snap.State, ts))
-
-		if colorPriority(snap.Color) > colorPriority(agg) {
-			agg = snap.Color
-			tooltip = fmt.Sprintf("repokeep: %s", snap.Message)
-		}
 	}
 
+	agg, tooltip := n.aggregateStatusLocked()
 	systray.SetIcon(IconBytes(agg))
 	systray.SetTooltip(tooltip)
 }

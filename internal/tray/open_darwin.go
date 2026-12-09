@@ -5,9 +5,19 @@ package tray
 import "os/exec"
 
 func openPath(target string) error {
-	return exec.Command("open", target).Start()
+	cmd := exec.Command("open", target)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func openTextFile(target string) error {
-	return exec.Command("open", "-t", target).Start()
+	cmd := exec.Command("open", "-t", target)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

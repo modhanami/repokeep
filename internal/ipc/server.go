@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/modhanami/repokeep/internal/logging"
@@ -26,9 +28,12 @@ type Handler interface {
 
 // Server serves JSON-over-HTTP requests on the local IPC endpoint.
 type Server struct {
-	ln      net.Listener
-	cleanup func()
-	srv     *http.Server
+	ln           net.Listener
+	cleanup      func()
+	srv          *http.Server
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	cleanupOnce  sync.Once
 }
 
 // NewServer binds the local IPC listener (failing with ErrAlreadyRunning if another daemon is active).
@@ -37,6 +42,7 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	shutdownCh := make(chan struct{})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
@@ -46,8 +52,11 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 		writeJSON(w, http.StatusOK, h.Status(r.Context()))
 	})
 	mux.HandleFunc("POST /sync", func(w http.ResponseWriter, r *http.Request) {
-		var req TargetRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		req, err := decodeTargetRequest(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		res, err := h.Sync(r.Context(), req.Target)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -64,8 +73,11 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
-		var req TargetRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		req, err := decodeTargetRequest(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		res, err := h.SetPaused(req.Target, true)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -74,8 +86,11 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /resume", func(w http.ResponseWriter, r *http.Request) {
-		var req TargetRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		req, err := decodeTargetRequest(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		res, err := h.SetPaused(req.Target, false)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -112,11 +127,11 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
 
-		ch, unsub := logger.Subscribe()
+		recent, ch, unsub := logger.RecentAndSubscribe(tail)
 		defer unsub()
 
 		enc := json.NewEncoder(w)
-		for _, entry := range logger.Recent(tail) {
+		for _, entry := range recent {
 			if err := enc.Encode(entry); err != nil {
 				return
 			}
@@ -127,6 +142,8 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 
 		for {
 			select {
+			case <-shutdownCh:
+				return
 			case <-r.Context().Done():
 				return
 			case entry, ok := <-ch:
@@ -144,13 +161,33 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 	})
 
 	return &Server{
-		ln:      ln,
-		cleanup: cleanup,
+		ln:         ln,
+		cleanup:    cleanup,
+		shutdownCh: shutdownCh,
 		srv: &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: 5 * time.Second,
 		},
 	}, nil
+}
+
+func decodeTargetRequest(r *http.Request) (TargetRequest, error) {
+	var req TargetRequest
+	if r.Body == nil {
+		return req, nil
+	}
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return TargetRequest{}, nil
+		}
+		return TargetRequest{}, fmt.Errorf("invalid JSON request body: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return TargetRequest{}, errors.New("unexpected trailing data in JSON request body")
+	}
+	return req, nil
 }
 
 // Serve runs the IPC HTTP server until Close is called.
@@ -162,14 +199,30 @@ func (s *Server) Serve() error {
 	return err
 }
 
-// Close gracefully stops the server and removes any socket file.
+// Close gracefully stops the server, cancels active log streams, releases the listener,
+// and runs transport cleanup.
 func (s *Server) Close(ctx context.Context) error {
-	defer func() {
+	s.shutdownOnce.Do(func() {
+		close(s.shutdownCh)
+	})
+	defer s.cleanupOnce.Do(func() {
 		if s.cleanup != nil {
 			s.cleanup()
 		}
-	}()
-	return s.srv.Shutdown(ctx)
+	})
+
+	shutErr := s.srv.Shutdown(ctx)
+	if shutErr != nil {
+		_ = s.srv.Close()
+	}
+	if s.ln != nil {
+		if lnErr := s.ln.Close(); lnErr != nil && !errors.Is(lnErr, net.ErrClosed) {
+			if shutErr == nil {
+				shutErr = lnErr
+			}
+		}
+	}
+	return shutErr
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

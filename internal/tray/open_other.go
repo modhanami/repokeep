@@ -5,7 +5,12 @@ package tray
 import "os/exec"
 
 func openPath(target string) error {
-	return exec.Command("xdg-open", target).Start()
+	cmd := exec.Command("xdg-open", target)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func openTextFile(target string) error {

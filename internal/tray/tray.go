@@ -57,7 +57,8 @@ func ColorForState(state syncer.RepoState) Color {
 
 // ConsoleUI logs tray state updates and alerts to a writer until native tray UI is wired.
 type ConsoleUI struct {
-	Out io.Writer
+	Out     io.Writer
+	LastErr error
 }
 
 // NewConsoleUI creates a ConsoleUI writing to stdout by default.
@@ -70,12 +71,28 @@ func NewConsoleUI(w io.Writer) *ConsoleUI {
 
 // Update prints a single structured status line.
 func (c *ConsoleUI) Update(snap StatusSnapshot) {
+	out := c.Out
+	if out == nil {
+		out = os.Stdout
+	}
 	ts := snap.UpdatedAt.Format("15:04:05")
-	fmt.Fprintf(c.Out, "[%s] [%s] %s: %s (%s)\n", ts, snap.Color, snap.RepoPath, snap.State, snap.Message)
+	if _, err := fmt.Fprintf(out, "[%s] [%s] %s: %s (%s)\n", ts, snap.Color, snap.RepoPath, snap.State, snap.Message); err != nil {
+		c.LastErr = fmt.Errorf("write status update: %w", err)
+		if out != os.Stderr {
+			_, _ = fmt.Fprintf(os.Stderr, "console status write failed: %v\n", err)
+		}
+	}
 }
 
 // Notify prints an alert line.
 func (c *ConsoleUI) Notify(title, body string) error {
-	fmt.Fprintf(c.Out, "[ALERT] %s: %s\n", title, body)
+	out := c.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	if _, err := fmt.Fprintf(out, "[ALERT] %s: %s\n", title, body); err != nil {
+		c.LastErr = fmt.Errorf("write alert: %w", err)
+		return c.LastErr
+	}
 	return nil
 }

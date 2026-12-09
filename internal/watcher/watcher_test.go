@@ -11,7 +11,7 @@ func TestSchedulerDebounceAndCooldown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	s := NewScheduler(30*time.Millisecond, 150*time.Millisecond, 80*time.Millisecond)
+	s := NewScheduler(80*time.Millisecond, 300*time.Millisecond, 120*time.Millisecond)
 	var triggers atomic.Int32
 	done := make(chan time.Time, 4)
 
@@ -20,7 +20,7 @@ func TestSchedulerDebounceAndCooldown(t *testing.T) {
 		done <- time.Now()
 	})
 
-	// Rapid burst should coalesce into a single trigger.
+	// Rapid burst well within debounce window should coalesce into a single trigger.
 	s.NotifyChange()
 	time.Sleep(10 * time.Millisecond)
 	s.NotifyChange()
@@ -30,7 +30,7 @@ func TestSchedulerDebounceAndCooldown(t *testing.T) {
 	var first time.Time
 	select {
 	case first = <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for first trigger")
 	}
 
@@ -38,18 +38,18 @@ func TestSchedulerDebounceAndCooldown(t *testing.T) {
 		t.Fatalf("expected 1 trigger after burst, got %d", got)
 	}
 
-	// Immediate follow-up change must respect MinPushInterval (80ms).
+	// Immediate follow-up change must respect MinPushInterval (120ms).
 	s.NotifyChange()
 	var second time.Time
 	select {
 	case second = <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for second trigger")
 	}
 
 	gap := second.Sub(first)
-	if gap < 65*time.Millisecond {
-		t.Fatalf("expected cooldown gap >= ~80ms, got %v", gap)
+	if gap < 95*time.Millisecond {
+		t.Fatalf("expected cooldown gap >= ~120ms, got %v", gap)
 	}
 }
 

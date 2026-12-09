@@ -2,12 +2,15 @@ package watcher
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/modhanami/repokeep/internal/config"
 )
 
 // FSNotifyBackend watches a directory tree recursively using OS filesystem events.
@@ -15,6 +18,10 @@ type FSNotifyBackend struct {
 	IgnoreGlobs []string
 	// IgnoreCheck optionally filters repo-relative paths (e.g. via `git check-ignore`).
 	IgnoreCheck func(relPaths []string) map[string]bool
+	// OnReady is optionally invoked once initial recursive watch registration succeeds.
+	OnReady func()
+	// OnError is optionally invoked when asynchronous watcher or registration errors occur.
+	OnError func(error)
 }
 
 // Watch registers recursive watches on root (excluding .git and gitignored dirs) and invokes onEvent on changes.
@@ -32,6 +39,9 @@ func (b FSNotifyBackend) Watch(ctx context.Context, root string, onEvent func())
 	if err := b.addRecursive(w, absRoot, absRoot); err != nil {
 		return err
 	}
+	if b.OnReady != nil {
+		b.OnReady()
+	}
 
 	for {
 		select {
@@ -45,18 +55,23 @@ func (b FSNotifyBackend) Watch(ctx context.Context, root string, onEvent func())
 				continue
 			}
 
-			base := filepath.Base(ev.Name)
-			if matchesIgnoreGlob(base, b.IgnoreGlobs) {
+			rel := relSlash(absRoot, ev.Name)
+			if rel != "" && config.MatchesAnyIgnoreGlob(rel, b.IgnoreGlobs) {
 				continue
 			}
 
-			rel := relSlash(absRoot, ev.Name)
 			if ev.Has(fsnotify.Create) {
 				if info, statErr := os.Stat(ev.Name); statErr == nil && info.IsDir() {
-					if b.isIgnored(rel + "/") {
+					if rel != "" && b.isIgnored(rel+"/") {
 						continue
 					}
-					_ = b.addRecursive(w, absRoot, ev.Name)
+					if addErr := b.addRecursive(w, absRoot, ev.Name); addErr != nil && !errors.Is(addErr, os.ErrNotExist) {
+						if b.OnError != nil {
+							b.OnError(fmt.Errorf("watch newly created dir %s: %w", ev.Name, addErr))
+						} else {
+							return fmt.Errorf("watch newly created dir %s: %w", ev.Name, addErr)
+						}
+					}
 					onEvent()
 					continue
 				}
@@ -69,10 +84,22 @@ func (b FSNotifyBackend) Watch(ctx context.Context, root string, onEvent func())
 			if ev.Has(fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename) {
 				onEvent()
 			}
-		case _, ok := <-w.Errors:
+		case watchErr, ok := <-w.Errors:
 			if !ok {
 				return nil
 			}
+			if errors.Is(watchErr, fsnotify.ErrEventOverflow) {
+				if b.OnError != nil {
+					b.OnError(fmt.Errorf("fsnotify event overflow (reconciling): %w", watchErr))
+					onEvent()
+					continue
+				}
+				return fmt.Errorf("fsnotify event overflow: %w", watchErr)
+			}
+			if b.OnError != nil {
+				b.OnError(fmt.Errorf("fsnotify watcher error: %w", watchErr))
+			}
+			return fmt.Errorf("fsnotify watcher error: %w", watchErr)
 		}
 	}
 }
@@ -89,9 +116,15 @@ func (b FSNotifyBackend) isIgnored(rel string) bool {
 func (b FSNotifyBackend) addRecursive(w *fsnotify.Watcher, absRoot, startDir string) error {
 	return filepath.WalkDir(startDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			if p == startDir {
+				return fmt.Errorf("walk watch root %s: %w", p, err)
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("walk watch path %s: %w", p, err)
 		}
-		if !d.IsDir() {
+		if d == nil || !d.IsDir() {
 			return nil
 		}
 		if d.Name() == ".git" {
@@ -103,16 +136,26 @@ func (b FSNotifyBackend) addRecursive(w *fsnotify.Watcher, absRoot, startDir str
 				return filepath.SkipDir
 			}
 		}
-		return w.Add(p)
+		if addErr := w.Add(p); addErr != nil {
+			if p != startDir && errors.Is(addErr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("register watch on %s: %w", p, addErr)
+		}
+		return nil
 	})
 }
 
 func relSlash(root, target string) string {
 	rel, err := filepath.Rel(root, target)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil {
 		return ""
 	}
-	return filepath.ToSlash(rel)
+	slash := filepath.ToSlash(rel)
+	if slash == "." || slash == ".." || strings.HasPrefix(slash, "../") {
+		return ""
+	}
+	return slash
 }
 
 func isInsideGitDir(root, target string) bool {
@@ -122,13 +165,4 @@ func isInsideGitDir(root, target string) bool {
 	}
 	slash := filepath.ToSlash(rel)
 	return slash == ".git" || strings.HasPrefix(slash, ".git/")
-}
-
-func matchesIgnoreGlob(name string, globs []string) bool {
-	for _, g := range globs {
-		if ok, err := filepath.Match(g, name); err == nil && ok {
-			return true
-		}
-	}
-	return false
 }

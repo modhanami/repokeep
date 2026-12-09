@@ -14,8 +14,10 @@ func TestFSNotifyNestedCreateAndIgnoreGlob(t *testing.T) {
 	defer cancel()
 
 	events := make(chan struct{}, 16)
+	ready := make(chan struct{})
 	backend := FSNotifyBackend{
 		IgnoreGlobs: []string{"*.tmp", "~$*"},
+		OnReady:     func() { close(ready) },
 	}
 
 	errCh := make(chan error, 1)
@@ -28,8 +30,11 @@ func TestFSNotifyNestedCreateAndIgnoreGlob(t *testing.T) {
 		})
 	}()
 
-	// Brief settle time for watcher registration.
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fsnotify ready signal")
+	}
 
 	// Ignored temp file must not trigger an event.
 	if err := os.WriteFile(filepath.Join(dir, "scratch.tmp"), []byte("tmp"), 0o644); err != nil {
@@ -46,8 +51,12 @@ func TestFSNotifyNestedCreateAndIgnoreGlob(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatalf("mkdir nested: %v", err)
 	}
-	// Drain any mkdir event, then verify write inside the newly watched nested dir triggers.
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the mkdir event (emitted after addRecursive registers the new dir), then drain extras.
+	select {
+	case <-events:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for nested dir creation event")
+	}
 	for len(events) > 0 {
 		<-events
 	}
@@ -77,7 +86,9 @@ func TestFSNotifyRespectsIgnoreCheck(t *testing.T) {
 	defer cancel()
 
 	events := make(chan struct{}, 16)
+	ready := make(chan struct{})
 	backend := FSNotifyBackend{
+		OnReady: func() { close(ready) },
 		IgnoreCheck: func(relPaths []string) map[string]bool {
 			out := make(map[string]bool)
 			for _, p := range relPaths {
@@ -99,11 +110,19 @@ func TestFSNotifyRespectsIgnoreCheck(t *testing.T) {
 		})
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fsnotify ready signal")
+	}
 
 	// Writing inside ignored dir or an ignored file must not trigger.
-	_ = os.WriteFile(filepath.Join(ignoredDir, "pkg.js"), []byte("x"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "debug.log"), []byte("log"), 0o644)
+	if err := os.WriteFile(filepath.Join(ignoredDir, "pkg.js"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write ignored pkg.js: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "debug.log"), []byte("log"), 0o644); err != nil {
+		t.Fatalf("write ignored debug.log: %v", err)
+	}
 	select {
 	case <-events:
 		t.Fatal("did not expect event for gitignored dir/file")

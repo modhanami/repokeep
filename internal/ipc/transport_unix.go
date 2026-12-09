@@ -42,9 +42,19 @@ func listenLocal(configPath string) (net.Listener, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
 	_ = os.Chmod(sockPath, 0o600)
+	createdInfo, statErr := os.Lstat(sockPath)
 	cleanup := func() {
-		_ = os.Remove(sockPath)
+		if statErr != nil {
+			return
+		}
+		curInfo, err := os.Lstat(sockPath)
+		if err == nil && os.SameFile(createdInfo, curInfo) {
+			_ = os.Remove(sockPath)
+		}
 	}
 	return ln, cleanup, nil
 }

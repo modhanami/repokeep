@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -56,8 +58,14 @@ type Daemon struct {
 	runner *gitexec.Runner
 	syncer *syncer.Syncer
 
+	cfgMu       sync.Mutex
+	reconcileMu sync.Mutex
+
 	mu        sync.Mutex
 	parentCtx context.Context
+	runCancel context.CancelFunc
+	stopping  bool
+	cfgGen    uint64
 	cfg       config.Config
 	workers   map[string]*repoWorker
 	statuses  map[string]ipc.RepoStatus
@@ -95,8 +103,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return err
 	}
 
+	runCtx, runCancel := context.WithCancel(ctx)
 	d.mu.Lock()
-	d.parentCtx = ctx
+	d.stopping = false
+	d.parentCtx = runCtx
+	d.runCancel = runCancel
 	d.ipcServer = srv
 	d.mu.Unlock()
 
@@ -114,8 +125,30 @@ func (d *Daemon) Start(ctx context.Context) error {
 // Stop shuts down the IPC server and waits for all repo workers to exit.
 func (d *Daemon) Stop() {
 	d.mu.Lock()
+	d.stopping = true
+	runCancel := d.runCancel
+	d.runCancel = nil
 	srv := d.ipcServer
 	d.ipcServer = nil
+	d.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
+
+	var closeErr error
+	if srv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		closeErr = srv.Close(shutCtx)
+		cancel()
+		if closeErr != nil {
+			d.logError("", "ipc server close failed: %v", closeErr)
+		}
+	}
+
+	// Serialize with any in-flight reconcileWorkers so no new workers can be created during Stop.
+	d.reconcileMu.Lock()
+	d.mu.Lock()
 	workers := make([]*repoWorker, 0, len(d.workers))
 	for k, w := range d.workers {
 		workers = append(workers, w)
@@ -123,18 +156,19 @@ func (d *Daemon) Stop() {
 	}
 	d.mu.Unlock()
 
-	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Close(shutCtx)
-		cancel()
-	}
 	for _, w := range workers {
 		w.cancel()
 	}
 	for _, w := range workers {
 		<-w.done
 	}
-	d.logInfo("", "daemon stopped")
+	d.reconcileMu.Unlock()
+
+	if closeErr != nil {
+		d.logWarn("", "daemon stopped with ipc close error: %v", closeErr)
+	} else {
+		d.logInfo("", "daemon stopped")
+	}
 }
 
 // Repos returns a copy of the currently loaded repo list.
@@ -294,7 +328,7 @@ func (d *Daemon) Sync(ctx context.Context, target string) (ipc.SyncResponse, err
 
 	res := ipc.SyncResponse{Results: make([]ipc.SyncItem, 0, len(selected))}
 	for _, repo := range selected {
-		rep, err := d.runSyncForRepo(ctx, repo, cfg)
+		rep, err := d.runSyncForRepo(ctx, nil, repo, cfg)
 		item := ipc.SyncItem{
 			RepoName: repo.DisplayName(),
 			Report:   rep,
@@ -309,12 +343,16 @@ func (d *Daemon) Sync(ctx context.Context, target string) (ipc.SyncResponse, err
 
 // Reload implements ipc.Handler: reloads config.toml and reconciles repo workers + tray.
 func (d *Daemon) Reload() (ipc.ActionResponse, error) {
+	d.cfgMu.Lock()
+	defer d.cfgMu.Unlock()
+
 	cfg, err := config.Load(d.cfgPath)
 	if err != nil {
 		return ipc.ActionResponse{}, err
 	}
 	d.mu.Lock()
 	d.cfg = cfg
+	d.cfgGen++
 	d.mu.Unlock()
 
 	d.reconcileWorkers()
@@ -328,23 +366,28 @@ func (d *Daemon) Reload() (ipc.ActionResponse, error) {
 
 // SetPaused implements ipc.Handler: updates config.toml paused state and reconciles live workers.
 func (d *Daemon) SetPaused(target string, paused bool) (ipc.ActionResponse, error) {
-	cfg, err := config.Load(d.cfgPath)
+	d.cfgMu.Lock()
+	defer d.cfgMu.Unlock()
+
+	var count int
+	cfg, err := config.Update(d.cfgPath, func(c *config.Config) error {
+		n, err := c.SetPaused(target, paused)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("no matching repository found")
+		}
+		count = n
+		return nil
+	})
 	if err != nil {
-		return ipc.ActionResponse{}, err
-	}
-	n, err := cfg.SetPaused(target, paused)
-	if err != nil {
-		return ipc.ActionResponse{}, err
-	}
-	if n == 0 {
-		return ipc.ActionResponse{}, fmt.Errorf("no matching repository found")
-	}
-	if err := config.Save(d.cfgPath, cfg); err != nil {
 		return ipc.ActionResponse{}, err
 	}
 
 	d.mu.Lock()
 	d.cfg = cfg
+	d.cfgGen++
 	d.mu.Unlock()
 
 	d.reconcileWorkers()
@@ -352,11 +395,11 @@ func (d *Daemon) SetPaused(target string, paused bool) (ipc.ActionResponse, erro
 	if paused {
 		action = "paused"
 	}
-	d.logInfo("", "%s %d repo(s)", action, n)
+	d.logInfo("", "%s %d repo(s)", action, count)
 	return ipc.ActionResponse{
 		OK:      true,
-		Count:   n,
-		Message: fmt.Sprintf("%s %d repo(s)", action, n),
+		Count:   count,
+		Message: fmt.Sprintf("%s %d repo(s)", action, count),
 	}, nil
 }
 
@@ -373,9 +416,17 @@ func (d *Daemon) Logger() *logging.Logger {
 }
 
 func (d *Daemon) reconcileWorkers() {
+	d.reconcileMu.Lock()
+	defer d.reconcileMu.Unlock()
+
 	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return
+	}
 	parentCtx := d.parentCtx
 	cfg := d.cfg
+	gen := d.cfgGen
 	desired := make(map[string]config.RepoConfig, len(cfg.Repos))
 	for _, r := range cfg.Repos {
 		desired[workerKey(r.Path)] = r
@@ -403,6 +454,10 @@ func (d *Daemon) reconcileWorkers() {
 	}
 
 	d.mu.Lock()
+	if d.stopping || d.cfgGen != gen {
+		d.mu.Unlock()
+		return
+	}
 	for _, r := range cfg.Repos {
 		k := workerKey(r.Path)
 		if _, exists := d.workers[k]; exists {
@@ -470,14 +525,22 @@ func workerNeedsRestart(w *repoWorker, next config.RepoConfig, nextEff config.Co
 }
 
 func (d *Daemon) runRepoLoop(ctx context.Context, w *repoWorker, cfg config.Config) {
+	// Close w.done only after child scheduler and watcher goroutines have exited.
 	defer close(w.done)
+	var childWG sync.WaitGroup
+	defer childWG.Wait()
+
+	var sched *watcher.Scheduler
 
 	runSync := func(runCtx context.Context) {
-		_, _ = d.runSyncForRepo(runCtx, w.repo, cfg)
+		_, _ = d.runSyncForRepo(runCtx, w, w.repo, cfg)
+		if sched != nil {
+			sched.RecordSyncEnd(time.Now())
+		}
 	}
 
 	if w.repo.Paused {
-		d.updateStatus(w.repo, syncer.SyncReport{
+		d.updateStatus(w, w.repo, syncer.SyncReport{
 			RepoPath:    w.repo.Path,
 			State:       syncer.StatePaused,
 			Message:     "paused",
@@ -489,29 +552,76 @@ func (d *Daemon) runRepoLoop(ctx context.Context, w *repoWorker, cfg config.Conf
 
 	eff := w.effCfg
 	if eff.SyncMode != config.SyncModePullOnly {
-		sched := watcher.NewScheduler(
+		sched = watcher.NewScheduler(
 			time.Duration(eff.DebounceSec)*time.Second,
 			time.Duration(eff.MaxWaitSec)*time.Second,
 			time.Duration(eff.MinPushIntervalSec)*time.Second,
 		)
 
+		var ignoreErrMu sync.Mutex
+		var lastIgnoreErrLog time.Time
 		primary := watcher.FSNotifyBackend{
 			IgnoreGlobs: eff.IgnoreGlobs,
 			IgnoreCheck: func(relPaths []string) map[string]bool {
 				res, err := d.runner.CheckIgnore(ctx, w.repo.Path, relPaths)
 				if err != nil {
+					if ctx.Err() == nil {
+						ignoreErrMu.Lock()
+						if time.Since(lastIgnoreErrLog) >= 30*time.Second {
+							lastIgnoreErrLog = time.Now()
+							d.logWarn(w.repo.DisplayName(), "git check-ignore failed: %v", err)
+						}
+						ignoreErrMu.Unlock()
+					}
 					return nil
 				}
 				return res
 			},
+			OnError: func(err error) {
+				if ctx.Err() == nil {
+					d.logWarn(w.repo.DisplayName(), "fsnotify watcher warning: %v", err)
+				}
+			},
 		}
-		fallback := watcher.PollBackend{Interval: 2 * time.Second}
+		fallback := watcher.PollBackend{
+			Interval: 2 * time.Second,
+			OnError: func(err error) {
+				if ctx.Err() == nil {
+					d.logWarn(w.repo.DisplayName(), "polling watcher scan error: %v", err)
+				}
+			},
+		}
 
-		go sched.Run(ctx, runSync)
+		childWG.Add(2)
 		go func() {
+			defer childWG.Done()
+			sched.Run(ctx, runSync)
+		}()
+		go func() {
+			defer childWG.Done()
 			if err := primary.Watch(ctx, w.repo.Path, sched.NotifyChange); err != nil && ctx.Err() == nil {
 				d.logWarn(w.repo.DisplayName(), "fsnotify watcher fallback to polling: %v", err)
-				_ = fallback.Watch(ctx, w.repo.Path, sched.NotifyChange)
+				backoff := 5 * time.Second
+				for ctx.Err() == nil {
+					pollErr := fallback.Watch(ctx, w.repo.Path, sched.NotifyChange)
+					if pollErr == nil || ctx.Err() != nil {
+						return
+					}
+					d.logWarn(w.repo.DisplayName(), "polling watcher failed (retrying in %s): %v", backoff, pollErr)
+					timer := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					if backoff < time.Minute {
+						backoff *= 2
+						if backoff > time.Minute {
+							backoff = time.Minute
+						}
+					}
+				}
 			}
 		}()
 	}
@@ -528,12 +638,15 @@ func (d *Daemon) runRepoLoop(ctx context.Context, w *repoWorker, cfg config.Conf
 		case <-w.triggerCh:
 			runSync(ctx)
 		case <-pullTicker.C:
+			if sched != nil && !sched.CanRunPeriodic(time.Now()) {
+				continue
+			}
 			runSync(ctx)
 		}
 	}
 }
 
-func (d *Daemon) runSyncForRepo(ctx context.Context, repo config.RepoConfig, cfg config.Config) (syncer.SyncReport, error) {
+func (d *Daemon) runSyncForRepo(ctx context.Context, owner *repoWorker, repo config.RepoConfig, cfg config.Config) (syncer.SyncReport, error) {
 	if !repo.Paused && d.ui != nil {
 		d.ui.Update(tray.StatusSnapshot{
 			RepoPath:  repo.Path,
@@ -545,7 +658,7 @@ func (d *Daemon) runSyncForRepo(ctx context.Context, repo config.RepoConfig, cfg
 	}
 
 	rep, err := d.syncer.SyncOnce(ctx, repo, cfg)
-	d.updateStatus(repo, rep, err)
+	d.updateStatus(owner, repo, rep, err)
 
 	name := repo.DisplayName()
 	if err != nil {
@@ -562,7 +675,7 @@ func (d *Daemon) runSyncForRepo(ctx context.Context, repo config.RepoConfig, cfg
 	return rep, err
 }
 
-func (d *Daemon) updateStatus(repo config.RepoConfig, rep syncer.SyncReport, err error) {
+func (d *Daemon) updateStatus(owner *repoWorker, repo config.RepoConfig, rep syncer.SyncReport, err error) {
 	now := rep.CompletedAt
 	if now.IsZero() {
 		now = time.Now()
@@ -571,6 +684,10 @@ func (d *Daemon) updateStatus(repo config.RepoConfig, rep syncer.SyncReport, err
 
 	d.mu.Lock()
 	key := workerKey(repo.Path)
+	if owner != nil && d.workers[key] != owner {
+		d.mu.Unlock()
+		return
+	}
 	st := d.statuses[key]
 	st.Name = repo.DisplayName()
 	st.Path = repo.Path
@@ -635,19 +752,39 @@ func (d *Daemon) maybeNotify(repo config.RepoConfig, rep syncer.SyncReport, err 
 	}
 	alertKey := string(rep.State) + "|" + body
 
+	now := time.Now()
+	var (
+		reserved  bool
+		prevAlert string
+		prevAt    time.Time
+		owner     *repoWorker
+	)
 	d.mu.Lock()
-	w, ok := d.workers[key]
-	if ok {
-		if w.lastAlert == alertKey && time.Since(w.lastAlertAt) < alertCooldown {
+	if w, ok := d.workers[key]; ok {
+		if w.lastAlert == alertKey && now.Sub(w.lastAlertAt) < alertCooldown {
 			d.mu.Unlock()
 			return
 		}
+		prevAlert = w.lastAlert
+		prevAt = w.lastAlertAt
 		w.lastAlert = alertKey
-		w.lastAlertAt = time.Now()
+		w.lastAlertAt = now
+		reserved = true
+		owner = w
 	}
 	d.mu.Unlock()
 
-	_ = d.notifier.Notify(title, fmt.Sprintf("%s: %s", repo.DisplayName(), body))
+	if notifyErr := d.notifier.Notify(title, fmt.Sprintf("%s: %s", repo.DisplayName(), body)); notifyErr != nil {
+		d.logWarn(repo.DisplayName(), "desktop notification failed: %v", notifyErr)
+		if reserved {
+			d.mu.Lock()
+			if cur, ok := d.workers[key]; ok && cur == owner && cur.lastAlert == alertKey && cur.lastAlertAt.Equal(now) {
+				cur.lastAlert = prevAlert
+				cur.lastAlertAt = prevAt
+			}
+			d.mu.Unlock()
+		}
+	}
 }
 
 func (d *Daemon) logInfo(repo, format string, args ...any) {
@@ -669,5 +806,13 @@ func (d *Daemon) logError(repo, format string, args ...any) {
 }
 
 func workerKey(p string) string {
-	return strings.ToLower(strings.TrimSpace(p))
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.ToSlash(filepath.Clean(trimmed))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
 }

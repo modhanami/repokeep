@@ -10,10 +10,18 @@ import (
 func openPath(target string) error {
 	cmd := exec.Command("explorer.exe", target)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func openTextFile(target string) error {
 	cmd := exec.Command("notepad.exe", target)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
