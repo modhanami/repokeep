@@ -11,6 +11,7 @@ type launchctlJobInfo struct {
 	pid             int
 	args            []string
 	hasArgs         bool
+	hasEnvCfg       bool
 	envCfg          string
 	inheritedEnvCfg string
 }
@@ -44,8 +45,9 @@ func parseLaunchctlPrint(printOut string) launchctlJobInfo {
 			}
 			if key, val, ok := strings.Cut(line, "=>"); ok {
 				if trimOptionalQuotes(strings.TrimSpace(key)) == "REPOKEEP_CONFIG" {
-					cfg := trimOptionalQuotes(strings.TrimSpace(val))
+					cfg := strings.TrimSpace(trimOptionalQuotes(strings.TrimSpace(val)))
 					if inEnv {
+						info.hasEnvCfg = true
 						info.envCfg = cfg
 					} else {
 						info.inheritedEnvCfg = cfg
@@ -119,8 +121,11 @@ func launchdJobMatchesTarget(printOut string, targetPID int, configPath, default
 			return sameConfigPath(jobCfg, configPath)
 		}
 	}
-	if info.envCfg != "" {
-		return sameConfigPath(info.envCfg, configPath)
+	if info.hasEnvCfg {
+		if info.envCfg != "" {
+			return sameConfigPath(info.envCfg, configPath)
+		}
+		return sameConfigPath(defaultConfigPath, configPath)
 	}
 	if info.inheritedEnvCfg != "" {
 		return sameConfigPath(info.inheritedEnvCfg, configPath)

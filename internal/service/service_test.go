@@ -105,6 +105,26 @@ func TestLaunchdJobMatchesTarget(t *testing.T) {
 		if launchdJobMatchesTarget(inhFirst, 4242, defCfg, defCfg, true) {
 			t.Fatal("expected job environment precedence to reject inherited default config")
 		}
+
+		emptyOverride := `
+	pid = 8888
+	arguments = {
+		/usr/local/bin/repokeep
+		daemon
+	}
+	inherited environment = {
+		REPOKEEP_CONFIG => /Users/alice/.config/repokeep/work.toml
+	}
+	environment = {
+		REPOKEEP_CONFIG => ""
+	}
+`
+		if !launchdJobMatchesTarget(emptyOverride, 4242, defCfg, defCfg, false) {
+			t.Fatal("expected empty job-level REPOKEEP_CONFIG to resolve to default config")
+		}
+		if launchdJobMatchesTarget(emptyOverride, 4242, altCfg, defCfg, true) {
+			t.Fatal("expected empty job-level REPOKEEP_CONFIG not to fall through to inherited work.toml")
+		}
 	})
 
 	t.Run("falls back to preConfirmed when arguments block omitted", func(t *testing.T) {

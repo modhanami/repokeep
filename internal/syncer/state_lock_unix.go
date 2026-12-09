@@ -50,6 +50,9 @@ func runWithUnixStateLock(ctx context.Context, f *os.File, lockPath string, excl
 		how = syscall.LOCK_EX | syscall.LOCK_NB
 	}
 	for {
+		if err := lockCtx.Err(); err != nil {
+			return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+		}
 		err := syscall.Flock(int(f.Fd()), how)
 		if err == nil {
 			break
@@ -71,5 +74,8 @@ func runWithUnixStateLock(ctx context.Context, f *os.File, lockPath string, excl
 	defer func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	}()
+	if err := lockCtx.Err(); err != nil {
+		return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+	}
 	return fn()
 }

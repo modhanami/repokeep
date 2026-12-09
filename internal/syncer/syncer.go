@@ -307,7 +307,10 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			report.CompletedAt = nowFn()
 			return report, nil
 		}
-		if res, err := s.Git.Fetch(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+		fetchID := newAttemptID()
+		fetchRef := "refs/repokeep/fetch/" + fetchID
+		defer s.cleanupFetchRef(repo.Path, fetchRef)
+		if res, err := s.Git.FetchToRef(ctx, repo.Path, repo.Remote, repo.Branch, fetchRef); err != nil {
 			if gitexec.IsNetworkError(res.Stderr) {
 				report.State = StateOffline
 				report.Message = "offline: remote fetch failed"
@@ -338,14 +341,28 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, nil
 			}
 		}
-		// Persist pull intent BEFORE checkout mutates HEAD so a post-pull failure is always recoverable.
-		targetHead := s.resolveFetchedTargetHead(ctx, repo)
-		if targetHead == "" {
+		targetHead, revErr := s.Git.RevParse(ctx, repo.Path, fetchRef)
+		if revErr != nil || targetHead == "" {
 			report.State = StateNeedsAttention
 			report.Message = "failed to resolve fetched remote commit"
-			return report, errors.New("fetched remote target commit unavailable")
+			if revErr == nil {
+				revErr = errors.New("fetched remote target commit unavailable")
+			}
+			return report, revErr
 		}
-		attemptID := newAttemptID()
+		// Re-check branch ref existence right before initialization so we never reset a concurrently committed local branch.
+		existsNow, existsErr := s.Git.LocalBranchExists(ctx, repo.Path, repo.Branch)
+		if existsErr != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to inspect local branch state"
+			return report, existsErr
+		}
+		if existsNow {
+			report.State = StateNeedsAttention
+			report.Message = "local branch acquired commits concurrently; retry sync"
+			return report, fmt.Errorf("branch %q already exists", repo.Branch)
+		}
+		attemptID := fetchID
 		wantPostPull := strings.TrimSpace(repo.PostPullHook) != ""
 		if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
 			cur.PullAttemptID = attemptID
@@ -359,7 +376,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		} else {
 			pending = st
 		}
-		if _, err := s.Git.CheckoutBranchAt(ctx, repo.Path, repo.Branch, targetHead); err != nil {
+		if _, err := s.Git.InitUnbornBranch(ctx, repo.Path, repo.Branch, targetHead); err != nil {
 			if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, "<unborn>", targetHead, wantPostPull); recErr != nil {
 				err = errors.Join(err, fmt.Errorf("reconcile pull intent: %w", recErr))
 			}
@@ -399,8 +416,11 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, nil
 	}
 
-	// Step 4: Fetch remote.
-	if res, err := s.Git.Fetch(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+	// Step 4: Fetch remote into attempt-specific ref so concurrent fetches cannot hijack targetHead.
+	fetchID := newAttemptID()
+	fetchRef := "refs/repokeep/fetch/" + fetchID
+	defer s.cleanupFetchRef(repo.Path, fetchRef)
+	if res, err := s.Git.FetchToRef(ctx, repo.Path, repo.Remote, repo.Branch, fetchRef); err != nil {
 		if gitexec.IsNetworkError(res.Stderr) {
 			report.State = StateOffline
 			report.Message = "offline: remote fetch failed"
@@ -436,7 +456,17 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, err
 	}
 
-	ahead, behind, err := s.Git.AheadBehind(ctx, repo.Path, repo.Remote, repo.Branch)
+	targetHead, err := s.Git.RevParse(ctx, repo.Path, fetchRef)
+	if err != nil || targetHead == "" {
+		report.State = StateNeedsAttention
+		report.Message = "failed to resolve fetched remote commit"
+		if err == nil {
+			err = errors.New("fetched remote target commit unavailable")
+		}
+		return report, err
+	}
+
+	ahead, behind, err := s.Git.AheadBehindRev(ctx, repo.Path, targetHead)
 	if err != nil {
 		report.State = StateNeedsAttention
 		report.Message = "failed to compute ahead/behind"
@@ -464,13 +494,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				report.Message = "failed to capture HEAD before pull"
 				return report, headErr
 			}
-			targetHead := s.resolveFetchedTargetHead(ctx, repo)
-			if targetHead == "" {
-				report.State = StateNeedsAttention
-				report.Message = "failed to resolve fetched remote commit"
-				return report, errors.New("fetched remote target commit unavailable")
-			}
-			attemptID := newAttemptID()
+			attemptID := fetchID
 			wantPostPull := strings.TrimSpace(repo.PostPullHook) != ""
 			if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
 				cur.PullAttemptID = attemptID
@@ -484,14 +508,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			} else {
 				pending = st
 			}
-			if _, err := s.Git.Rebase(ctx, repo.Path, targetHead); err != nil {
-				op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
-				if opErr != nil {
-					report.State = StateNeedsAttention
-					report.Message = "failed to inspect pull state"
-					return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", err, opErr)
-				}
-				if op != "rebase" {
+			if ahead == 0 {
+				if _, err := s.Git.MergeFastForward(ctx, repo.Path, targetHead); err != nil {
 					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
 						err = errors.Join(err, fmt.Errorf("reconcile pull intent: %w", recErr))
 					}
@@ -499,17 +517,68 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 					report.Message = "pull_only: pull failed"
 					return report, err
 				}
-				if abortErr := s.Git.RebaseAbort(ctx, repo.Path); abortErr != nil {
+			} else {
+				forkPoint, hasForkPoint, fpErr := s.Git.MergeBaseForkPoint(ctx, repo.Path, "refs/remotes/"+repo.Remote+"/"+repo.Branch, "HEAD")
+				if fpErr != nil {
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						fpErr = errors.Join(fpErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
 					report.State = StateNeedsAttention
-					report.Message = "pull_only: rebase abort failed"
-					return report, fmt.Errorf("pull_only rebase failed (%v) and rebase --abort failed: %w", err, abortErr)
+					report.Message = "failed to compute rebase fork point"
+					return report, fpErr
 				}
-				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-					err = errors.Join(err, fmt.Errorf("reconcile pull intent: %w", recErr))
+				var rErr error
+				if hasForkPoint && forkPoint != "" {
+					_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, forkPoint)
+				} else {
+					_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
 				}
-				report.State = StateNeedsAttention
-				report.Message = "pull_only: local commits diverge from remote"
-				return report, err
+				if rErr != nil {
+					recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
+					op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
+					if opErr != nil {
+						recCancel()
+						report.State = StateNeedsAttention
+						report.Message = "failed to inspect pull state"
+						return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", rErr, opErr)
+					}
+					if ctx.Err() != nil {
+						if op == "rebase" {
+							if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
+								rErr = errors.Join(rErr, fmt.Errorf("abort canceled rebase: %w", abortErr))
+							}
+						}
+						recCancel()
+						if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+							rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+						}
+						report.State = StateNeedsAttention
+						report.Message = "pull_only: pull canceled"
+						return report, rErr
+					}
+					if op != "rebase" {
+						recCancel()
+						if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+							rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+						}
+						report.State = StateNeedsAttention
+						report.Message = "pull_only: pull failed"
+						return report, rErr
+					}
+					abortErr := s.Git.RebaseAbort(recCtx, repo.Path)
+					recCancel()
+					if abortErr != nil {
+						report.State = StateNeedsAttention
+						report.Message = "pull_only: rebase abort failed"
+						return report, fmt.Errorf("pull_only rebase failed (%v) and rebase --abort failed: %w", rErr, abortErr)
+					}
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.Message = "pull_only: local commits diverge from remote"
+					return report, rErr
+				}
 			}
 			report.Pulled = true
 			if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
@@ -567,7 +636,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, nil
 	}
 
-	// Two-way mode: rebase onto fetched remote commit, pull LFS, run post_pull_hook, and push.
+	// Two-way mode: fast-forward or fork-point rebase onto fetched remote commit, pull LFS, run post_pull_hook, and push.
 	if behind > 0 {
 		prePullHead, headErr := s.Git.RevParseHead(ctx, repo.Path)
 		if headErr != nil {
@@ -575,13 +644,20 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			report.Message = "failed to capture HEAD before pull"
 			return report, headErr
 		}
-		targetHead := s.resolveFetchedTargetHead(ctx, repo)
-		if targetHead == "" {
+		statusEntries, stErr := s.Git.StatusPaths(ctx, repo.Path)
+		if stErr != nil {
 			report.State = StateNeedsAttention
-			report.Message = "failed to resolve fetched remote commit"
-			return report, errors.New("fetched remote target commit unavailable")
+			report.Message = "git status failed before pull"
+			return report, stErr
 		}
-		attemptID := newAttemptID()
+		hasTrackedDirty := false
+		for _, e := range statusEntries {
+			if e.Code != "??" {
+				hasTrackedDirty = true
+				break
+			}
+		}
+		attemptID := fetchID
 		wantPostPull := strings.TrimSpace(repo.PostPullHook) != ""
 		if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
 			cur.PullAttemptID = attemptID
@@ -595,127 +671,172 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		} else {
 			pending = st
 		}
-		if _, err := s.Git.Rebase(ctx, repo.Path, targetHead); err != nil {
-			op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
-			if opErr != nil {
-				report.State = StateNeedsAttention
-				report.Message = "failed to inspect pull state"
-				return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", err, opErr)
-			}
-			if op != "rebase" {
+		if ahead == 0 && !hasTrackedDirty {
+			if _, err := s.Git.MergeFastForward(ctx, repo.Path, targetHead); err != nil {
 				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
 					err = errors.Join(err, fmt.Errorf("reconcile pull intent: %w", recErr))
 				}
-				// Do NOT enter conflict fallback or reset --hard when no rebase started
-				// (e.g. rebase refused dirty worktree containing skipped oversized tracked edits).
 				report.State = StateNeedsAttention
 				report.Message = "pull failed (worktree preserved)"
 				return report, err
 			}
-			// Rebase conflict: abort back to prePullHead, verify clean worktree, preserve local work on conflict branch, then fast-forward.
-			if abortErr := s.Git.RebaseAbort(ctx, repo.Path); abortErr != nil {
-				report.State = StateNeedsAttention
-				report.Message = "rebase conflict: rebase --abort failed"
-				return report, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", err, abortErr)
-			}
-			if dirtyAfterAbort, stErr := s.Git.StatusPaths(ctx, repo.Path); stErr != nil {
-				report.State = StateNeedsAttention
-				report.Message = "rebase conflict: failed to inspect worktree after abort"
-				return report, fmt.Errorf("inspect worktree after rebase abort: %w", stErr)
-			} else if len(dirtyAfterAbort) > 0 {
-				workErr := fmt.Errorf("worktree has %d uncommitted path(s) after rebase abort", len(dirtyAfterAbort))
+		} else {
+			forkPoint, hasForkPoint, fpErr := s.Git.MergeBaseForkPoint(ctx, repo.Path, "refs/remotes/"+repo.Remote+"/"+repo.Branch, "HEAD")
+			if fpErr != nil {
 				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-					workErr = errors.Join(workErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					fpErr = errors.Join(fpErr, fmt.Errorf("reconcile pull intent: %w", recErr))
 				}
 				report.State = StateNeedsAttention
-				report.Message = "rebase conflict aborted with uncommitted worktree changes (reset skipped to prevent data loss)"
-				return report, workErr
+				report.Message = "failed to compute rebase fork point"
+				return report, fpErr
 			}
-			conflictBranch := fmt.Sprintf("sync-conflict/%s-%s", s.host(), nowFn().UTC().Format("20060102-150405"))
-			if bErr := s.Git.CreateBranchAt(ctx, repo.Path, conflictBranch, prePullHead); bErr != nil {
-				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-					bErr = errors.Join(bErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-				}
-				report.State = StateNeedsAttention
-				report.Message = "failed to create conflict branch"
-				return report, bErr
-			}
-			if _, pErr := s.Git.Push(ctx, repo.Path, repo.Remote, conflictBranch); pErr != nil {
-				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-					pErr = errors.Join(pErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-				}
-				report.State = StateNeedsAttention
-				report.ConflictBranch = conflictBranch
-				report.Message = fmt.Sprintf("conflict branch %s created locally (push failed)", conflictBranch)
-				return report, pErr
-			}
-			resetAttemptID := newAttemptID()
-			if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
-				cur.PullAttemptID = resetAttemptID
-				cur.PullAttemptFromHead = prePullHead
-				cur.PullAttemptTargetHead = targetHead
-				cur.PullAttemptWantPostPull = false
-			}); err != nil {
-				report.State = StateNeedsAttention
-				report.ConflictBranch = conflictBranch
-				report.Message = "failed to persist conflict reset intent"
-				return report, err
+			var rErr error
+			if hasForkPoint && forkPoint != "" {
+				_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, forkPoint)
 			} else {
-				pending = st
+				_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
 			}
-			if rErr := s.Git.ResetHard(ctx, repo.Path, targetHead); rErr != nil {
-				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, resetAttemptID, prePullHead, targetHead, false); recErr != nil {
-					rErr = errors.Join(rErr, fmt.Errorf("reconcile reset intent: %w", recErr))
+			if rErr != nil {
+				recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
+				op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
+				if opErr != nil {
+					recCancel()
+					report.State = StateNeedsAttention
+					report.Message = "failed to inspect pull state"
+					return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", rErr, opErr)
 				}
-				report.State = StateNeedsAttention
-				report.ConflictBranch = conflictBranch
-				report.Message = "failed to fast-forward after conflict"
-				return report, rErr
-			}
-			if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
-				if cur.PullAttemptID == resetAttemptID {
-					cur.PullAttemptID = ""
-					cur.PullAttemptFromHead = ""
-					cur.PullAttemptTargetHead = ""
+				if ctx.Err() != nil {
+					if op == "rebase" {
+						if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
+							rErr = errors.Join(rErr, fmt.Errorf("abort canceled rebase: %w", abortErr))
+						}
+					}
+					recCancel()
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.Message = "pull canceled"
+					return report, rErr
+				}
+				if op != "rebase" {
+					recCancel()
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					// Do NOT enter conflict fallback or reset --hard when no rebase started
+					// (e.g. rebase refused dirty worktree containing skipped oversized tracked edits).
+					report.State = StateNeedsAttention
+					report.Message = "pull failed (worktree preserved)"
+					return report, rErr
+				}
+				// Rebase conflict: abort back to prePullHead, verify clean worktree, preserve local work on conflict branch, then fast-forward.
+				abortErr := s.Git.RebaseAbort(recCtx, repo.Path)
+				recCancel()
+				if abortErr != nil {
+					report.State = StateNeedsAttention
+					report.Message = "rebase conflict: rebase --abort failed"
+					return report, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", rErr, abortErr)
+				}
+				if dirtyAfterAbort, stErr := s.Git.StatusPaths(ctx, repo.Path); stErr != nil {
+					report.State = StateNeedsAttention
+					report.Message = "rebase conflict: failed to inspect worktree after abort"
+					return report, fmt.Errorf("inspect worktree after rebase abort: %w", stErr)
+				} else if len(dirtyAfterAbort) > 0 {
+					workErr := fmt.Errorf("worktree has %d uncommitted path(s) after rebase abort", len(dirtyAfterAbort))
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						workErr = errors.Join(workErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.Message = "rebase conflict aborted with uncommitted worktree changes (reset skipped to prevent data loss)"
+					return report, workErr
+				}
+				conflictBranch := fmt.Sprintf("sync-conflict/%s-%s", s.host(), nowFn().UTC().Format("20060102-150405"))
+				if bErr := s.Git.CreateBranchAt(ctx, repo.Path, conflictBranch, prePullHead); bErr != nil {
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						bErr = errors.Join(bErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.Message = "failed to create conflict branch"
+					return report, bErr
+				}
+				if _, pErr := s.Git.Push(ctx, repo.Path, repo.Remote, conflictBranch); pErr != nil {
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
+						pErr = errors.Join(pErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.ConflictBranch = conflictBranch
+					report.Message = fmt.Sprintf("conflict branch %s created locally (push failed)", conflictBranch)
+					return report, pErr
+				}
+				resetAttemptID := newAttemptID()
+				if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
+					cur.PullAttemptID = resetAttemptID
+					cur.PullAttemptFromHead = prePullHead
+					cur.PullAttemptTargetHead = targetHead
 					cur.PullAttemptWantPostPull = false
+				}); err != nil {
+					report.State = StateNeedsAttention
+					report.ConflictBranch = conflictBranch
+					report.Message = "failed to persist conflict reset intent"
+					return report, err
+				} else {
+					pending = st
 				}
-				cur.PendingLFSPull = true
-			}); err != nil {
-				report.State = StateNeedsAttention
-				report.ConflictBranch = conflictBranch
-				report.Message = "failed to persist pending LFS state after conflict"
-				return report, err
-			} else {
-				pending = st
-			}
-			if lfsRes, lfsErr := s.Git.LFSPull(ctx, repo.Path); lfsErr != nil {
-				report.Pulled = true
-				report.ConflictBranch = conflictBranch
-				if gitexec.IsNetworkError(lfsRes.Stderr) {
-					report.State = StateOffline
-					report.Message = fmt.Sprintf("conflict preserved on %s, but offline during git lfs pull", conflictBranch)
+				if rErr := s.Git.ResetHard(ctx, repo.Path, targetHead); rErr != nil {
+					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, resetAttemptID, prePullHead, targetHead, false); recErr != nil {
+						rErr = errors.Join(rErr, fmt.Errorf("reconcile reset intent: %w", recErr))
+					}
+					report.State = StateNeedsAttention
+					report.ConflictBranch = conflictBranch
+					report.Message = "failed to fast-forward after conflict"
+					return report, rErr
+				}
+				if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
+					if cur.PullAttemptID == resetAttemptID {
+						cur.PullAttemptID = ""
+						cur.PullAttemptFromHead = ""
+						cur.PullAttemptTargetHead = ""
+						cur.PullAttemptWantPostPull = false
+					}
+					cur.PendingLFSPull = true
+				}); err != nil {
+					report.State = StateNeedsAttention
+					report.ConflictBranch = conflictBranch
+					report.Message = "failed to persist pending LFS state after conflict"
+					return report, err
+				} else {
+					pending = st
+				}
+				if lfsRes, lfsErr := s.Git.LFSPull(ctx, repo.Path); lfsErr != nil {
+					report.Pulled = true
+					report.ConflictBranch = conflictBranch
+					if gitexec.IsNetworkError(lfsRes.Stderr) {
+						report.State = StateOffline
+						report.Message = fmt.Sprintf("conflict preserved on %s, but offline during git lfs pull", conflictBranch)
+						return report, lfsErr
+					}
+					report.State = StateNeedsAttention
+					report.Message = fmt.Sprintf("conflict preserved on %s, but git lfs pull failed", conflictBranch)
 					return report, lfsErr
 				}
+				if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
+					cur.PendingLFSPull = false
+				}); err != nil {
+					report.State = StateNeedsAttention
+					report.ConflictBranch = conflictBranch
+					report.Message = "failed to update pending sync state"
+					return report, err
+				} else {
+					pending = st
+				}
 				report.State = StateNeedsAttention
-				report.Message = fmt.Sprintf("conflict preserved on %s, but git lfs pull failed", conflictBranch)
-				return report, lfsErr
-			}
-			if st, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
-				cur.PendingLFSPull = false
-			}); err != nil {
-				report.State = StateNeedsAttention
+				report.Pulled = true
 				report.ConflictBranch = conflictBranch
-				report.Message = "failed to update pending sync state"
-				return report, err
-			} else {
-				pending = st
+				report.Message = fmt.Sprintf("conflict preserved on branch %s", conflictBranch)
+				report.CompletedAt = nowFn()
+				return report, nil
 			}
-			report.State = StateNeedsAttention
-			report.Pulled = true
-			report.ConflictBranch = conflictBranch
-			report.Message = fmt.Sprintf("conflict preserved on branch %s", conflictBranch)
-			report.CompletedAt = nowFn()
-			return report, nil
 		}
 
 		report.Pulled = true
@@ -978,14 +1099,20 @@ func (s *Syncer) ensureLFSCleanFilter(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (s *Syncer) resolveFetchedTargetHead(ctx context.Context, repo config.RepoConfig) string {
-	if sha, err := s.Git.RevParse(ctx, repo.Path, "FETCH_HEAD"); err == nil && sha != "" {
-		return sha
+func (s *Syncer) localTimeout() time.Duration {
+	if s.Git != nil && s.Git.LocalTimeout > 0 {
+		return s.Git.LocalTimeout
 	}
-	if sha, err := s.Git.RevParse(ctx, repo.Path, "refs/remotes/"+repo.Remote+"/"+repo.Branch); err == nil && sha != "" {
-		return sha
+	return 10 * time.Second
+}
+
+func (s *Syncer) cleanupFetchRef(repoDir, fetchRef string) {
+	if fetchRef == "" {
+		return
 	}
-	return ""
+	ctx, cancel := context.WithTimeout(context.Background(), s.localTimeout())
+	defer cancel()
+	_ = s.Git.DeleteRef(ctx, repoDir, fetchRef)
 }
 
 func (s *Syncer) reconcilePullAttempt(ctx context.Context, repoDir, gitDir string, pending *pendingSyncState, attemptID, fromHead, targetHead string, wantPostPull bool) error {
@@ -1036,11 +1163,7 @@ func (s *Syncer) reconcilePullAttempt(ctx context.Context, repoDir, gitDir strin
 }
 
 func (s *Syncer) reconcilePullAttemptOnError(repoDir, gitDir string, pending *pendingSyncState, attemptID, fromHead, targetHead string, wantPostPull bool) error {
-	timeout := s.Git.LocalTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	checkCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	checkCtx, cancel := context.WithTimeout(context.Background(), s.localTimeout())
 	defer cancel()
 	return s.reconcilePullAttempt(checkCtx, repoDir, gitDir, pending, attemptID, fromHead, targetHead, wantPostPull)
 }

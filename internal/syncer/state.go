@@ -11,23 +11,45 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/modhanami/repokeep/internal/gitexec"
 )
 
 const pendingStateFileName = "repokeep-state.json"
 
 type pendingConflictCleanup struct {
-	Branch     string `json:"branch,omitempty"`
-	Remote     string `json:"remote,omitempty"`
-	PushDestID string `json:"push_dest_id,omitempty"`
-	BranchSHA  string `json:"branch_sha,omitempty"`
-	PinnedRef  string `json:"pinned_ref,omitempty"`
+	Branch            string `json:"branch,omitempty"`
+	Remote            string `json:"remote,omitempty"`
+	PushDestID        string `json:"push_dest_id,omitempty"`
+	LegacyFetchDestID string `json:"legacy_fetch_dest_id,omitempty"`
+	BranchSHA         string `json:"branch_sha,omitempty"`
+	PinnedRef         string `json:"pinned_ref,omitempty"`
 }
 
 func (c *pendingConflictCleanup) matches(other pendingConflictCleanup) bool {
 	if c == nil || c.Branch == "" || c.Remote == "" || c.PushDestID == "" || c.BranchSHA == "" || c.PinnedRef == "" {
 		return false
 	}
-	return *c == other
+	return c.Branch == other.Branch &&
+		c.Remote == other.Remote &&
+		c.PushDestID == other.PushDestID &&
+		c.BranchSHA == other.BranchSHA &&
+		c.PinnedRef == other.PinnedRef
+}
+
+func (c *pendingConflictCleanup) isLegacyForBranch(branch string) bool {
+	return c != nil && c.Branch == branch && c.PushDestID == ""
+}
+
+func (c *pendingConflictCleanup) matchesLegacySingleURL(branch, remote, fetchDestID, branchSHA, pinnedRef string) bool {
+	if c == nil || c.Branch == "" || c.Remote == "" || c.LegacyFetchDestID == "" || c.BranchSHA == "" || c.PinnedRef == "" {
+		return false
+	}
+	return c.Branch == branch &&
+		c.Remote == remote &&
+		c.LegacyFetchDestID == fetchDestID &&
+		c.BranchSHA == branchSHA &&
+		c.PinnedRef == pinnedRef
 }
 
 type pendingSyncState struct {
@@ -63,11 +85,31 @@ func (s *pendingSyncState) UnmarshalJSON(data []byte) error {
 				cleanup = &pendingConflictCleanup{Branch: legacyBranch}
 			}
 		} else {
-			var obj pendingConflictCleanup
+			type pendingConflictCleanupWire struct {
+				Branch            string `json:"branch,omitempty"`
+				Remote            string `json:"remote,omitempty"`
+				PushDestID        string `json:"push_dest_id,omitempty"`
+				LegacyFetchDestID string `json:"legacy_fetch_dest_id,omitempty"`
+				RemoteURL         string `json:"remote_url,omitempty"`
+				BranchSHA         string `json:"branch_sha,omitempty"`
+				PinnedRef         string `json:"pinned_ref,omitempty"`
+			}
+			var obj pendingConflictCleanupWire
 			if err := json.Unmarshal(trimmed, &obj); err != nil {
 				return err
 			}
-			cleanup = &obj
+			legacyID := obj.LegacyFetchDestID
+			if obj.PushDestID == "" && legacyID == "" && obj.RemoteURL != "" {
+				legacyID = gitexec.RemoteDestinationID(obj.RemoteURL)
+			}
+			cleanup = &pendingConflictCleanup{
+				Branch:            obj.Branch,
+				Remote:            obj.Remote,
+				PushDestID:        obj.PushDestID,
+				LegacyFetchDestID: legacyID,
+				BranchSHA:         obj.BranchSHA,
+				PinnedRef:         obj.PinnedRef,
+			}
 		}
 	}
 	*s = pendingSyncState{

@@ -364,10 +364,15 @@ func (r *Runner) DeleteRemoteBranch(ctx context.Context, dir, remote, branch str
 	return r.Run(ctx, dir, r.NetworkTimeout, "push", remote, "--delete", branch)
 }
 
-// DeleteRemoteBranchIfMatch deletes refs/heads/<branch> on remote only if it still points at expectedSHA.
-func (r *Runner) DeleteRemoteBranchIfMatch(ctx context.Context, dir, remote, branch, expectedSHA string) (Result, error) {
+// DeleteRemoteBranchIfMatchAtURL deletes refs/heads/<branch> at pushURL only if it still points at expectedSHA.
+func (r *Runner) DeleteRemoteBranchIfMatchAtURL(ctx context.Context, dir, pushURL, branch, expectedSHA string) (Result, error) {
 	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedSHA)
-	return r.Run(ctx, dir, r.NetworkTimeout, "push", lease, remote, ":refs/heads/"+branch)
+	return r.Run(ctx, dir, r.NetworkTimeout, "push", lease, pushURL, ":refs/heads/"+branch)
+}
+
+// PushRefToURL pushes refSpec directly to pushURL.
+func (r *Runner) PushRefToURL(ctx context.Context, dir, pushURL, refSpec string) (Result, error) {
+	return r.Run(ctx, dir, r.NetworkTimeout, "push", pushURL, refSpec)
 }
 
 // BranchCommitSummary returns a one-line date + subject summary for branch.
@@ -625,14 +630,61 @@ func (r *Runner) AheadBehind(ctx context.Context, dir, remote, branch string) (i
 	return ahead, behind, nil
 }
 
+// FetchToRef fetches remote/branch into both destRef (for this invocation) and the remote tracking ref.
+func (r *Runner) FetchToRef(ctx context.Context, dir, remote, branch, destRef string) (Result, error) {
+	refSpec1 := fmt.Sprintf("+refs/heads/%s:%s", branch, destRef)
+	refSpec2 := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
+	return r.Run(ctx, dir, r.NetworkTimeout, "fetch", remote, refSpec1, refSpec2)
+}
+
+// DeleteRef deletes a local git ref if present.
+func (r *Runner) DeleteRef(ctx context.Context, dir, ref string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "update-ref", "-d", ref)
+	return err
+}
+
+// AheadBehindRev returns (ahead, behind) commit counts of HEAD relative to targetRev.
+func (r *Runner) AheadBehindRev(ctx context.Context, dir, targetRev string) (int, int, error) {
+	return r.revListLeftRight(ctx, dir, targetRev+"...HEAD")
+}
+
+// MergeFastForward fast-forwards the current branch to targetRev without invoking rebase.
+func (r *Runner) MergeFastForward(ctx context.Context, dir, targetRev string) (Result, error) {
+	return r.Run(ctx, dir, r.LocalTimeout, "merge", "--ff-only", targetRev)
+}
+
+// MergeBaseForkPoint resolves the fork point between trackingRef's reflog and headRef.
+func (r *Runner) MergeBaseForkPoint(ctx context.Context, dir, trackingRef, headRef string) (string, bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-base", "--fork-point", trackingRef, headRef)
+	if err == nil {
+		return strings.TrimSpace(res.Stdout), true, nil
+	}
+	if res.ExitCode == 1 {
+		return "", false, nil
+	}
+	return "", false, err
+}
+
+// RebaseOnto replays commits after upstreamRev onto ontoRev without fetching.
+func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev string) (Result, error) {
+	return r.Run(ctx, dir, r.LocalTimeout, "rebase", "--onto", ontoRev, upstreamRev)
+}
+
 // Rebase runs `git rebase <upstream>` locally without fetching.
 func (r *Runner) Rebase(ctx context.Context, dir, upstream string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", upstream)
 }
 
-// CheckoutBranchAt checks out branch pointing at targetRev (`git checkout -B <branch> <targetRev>`).
-func (r *Runner) CheckoutBranchAt(ctx context.Context, dir, branch, targetRev string) (Result, error) {
-	return r.Run(ctx, dir, r.LocalTimeout, "checkout", "-B", branch, targetRev)
+// InitUnbornBranch creates branch at targetRev only if refs/heads/<branch> does not yet exist.
+func (r *Runner) InitUnbornBranch(ctx context.Context, dir, branch, targetRev string) (Result, error) {
+	exists, err := r.LocalBranchExists(ctx, dir, branch)
+	if err != nil {
+		return Result{}, err
+	}
+	if exists {
+		return Result{}, fmt.Errorf("branch %q already exists", branch)
+	}
+	return r.Run(ctx, dir, r.LocalTimeout, "checkout", "-b", branch, targetRev)
 }
 
 // PullRebase runs `git pull --rebase <remote> <branch>`.
@@ -695,11 +747,22 @@ func (r *Runner) RemotePushURLs(ctx context.Context, dir, remote string) ([]stri
 }
 
 // RemoteDestinationID returns a credential-free SHA-256 identifier for a Git remote URL.
+// It strips HTTP/HTTPS userinfo/query/fragment and SSH passwords while keeping SSH usernames.
 func RemoteDestinationID(rawURL string) string {
 	sanitized := strings.TrimSpace(rawURL)
 	if strings.Contains(sanitized, "://") {
 		if parsed, err := url.Parse(sanitized); err == nil && parsed.Scheme != "" {
-			parsed.User = nil
+			if strings.EqualFold(parsed.Scheme, "ssh") || strings.EqualFold(parsed.Scheme, "git+ssh") {
+				if parsed.User != nil {
+					if u := parsed.User.Username(); u != "" {
+						parsed.User = url.User(u)
+					} else {
+						parsed.User = nil
+					}
+				}
+			} else {
+				parsed.User = nil
+			}
 			parsed.RawQuery = ""
 			parsed.Fragment = ""
 			sanitized = parsed.String()
@@ -709,12 +772,19 @@ func RemoteDestinationID(rawURL string) string {
 		if !isWinDrive {
 			colon := strings.IndexByte(sanitized, ':')
 			at := strings.IndexByte(sanitized, '@')
-			if at != -1 && colon != -1 && at < colon {
-				sanitized = sanitized[at+1:]
+			if at != -1 {
+				if pwdColon := strings.IndexByte(sanitized[:at], ':'); pwdColon != -1 && (colon == -1 || pwdColon < at) {
+					sanitized = sanitized[:pwdColon] + sanitized[at:]
+				}
 			}
 		}
 	}
-	sanitized = redactURLCredentials(sanitized)
+	if strings.Contains(sanitized, "://") {
+		parsed, err := url.Parse(sanitized)
+		if err != nil || (parsed.User != nil && func() bool { _, has := parsed.User.Password(); return has }()) || !strings.EqualFold(parsed.Scheme, "ssh") && !strings.EqualFold(parsed.Scheme, "git+ssh") {
+			sanitized = redactURLCredentials(sanitized)
+		}
+	}
 	sum := sha256.Sum256([]byte(sanitized))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }

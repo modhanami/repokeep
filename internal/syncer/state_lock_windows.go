@@ -52,6 +52,9 @@ func runWithWindowsStateLock(ctx context.Context, f *os.File, lockPath string, e
 	}
 	handle := windows.Handle(f.Fd())
 	for {
+		if err := lockCtx.Err(); err != nil {
+			return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+		}
 		var ol windows.Overlapped
 		err := windows.LockFileEx(handle, flags, 0, 1, 0, &ol)
 		if err == nil {
@@ -72,5 +75,8 @@ func runWithWindowsStateLock(ctx context.Context, f *os.File, lockPath string, e
 		var uol windows.Overlapped
 		_ = windows.UnlockFileEx(handle, 0, 1, 0, &uol)
 	}()
+	if err := lockCtx.Err(); err != nil {
+		return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+	}
 	return fn()
 }

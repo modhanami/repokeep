@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,7 +267,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 	})
 
-	t.Run("Interrupted pull after HEAD advances preserves post_pull recovery", func(t *testing.T) {
+	t.Run("InterruptedPullRecovery", func(t *testing.T) {
 		_, cloneA, cloneB, r := setupTwoClones(t)
 		sA := New(r)
 		sB := New(r)
@@ -280,7 +281,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("sync A: %v", err)
 		}
 
-		// Install a slow post-checkout hook in cloneB that signals when rebase advances HEAD.
+		// Install a slow post-merge hook in cloneB that signals when fast-forward merge advances HEAD.
 		gitDirB, err := r.GitDir(ctx, cloneB)
 		if err != nil {
 			t.Fatalf("GitDir B: %v", err)
@@ -292,11 +293,11 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "config", "core.hooksPath", hooksDir); err != nil {
 			t.Fatalf("set core.hooksPath: %v", err)
 		}
-		markerPath := filepath.ToSlash(filepath.Join(gitDirB, "post-checkout.started"))
+		markerPath := filepath.ToSlash(filepath.Join(gitDirB, "post-merge.started"))
 		hookScript := "#!/bin/sh\necho started > \"" + markerPath + "\"\nsleep 2\n"
-		postCheckoutHook := filepath.Join(hooksDir, "post-checkout")
-		if err := os.WriteFile(postCheckoutHook, []byte(hookScript), 0o755); err != nil {
-			t.Fatalf("write post-checkout hook: %v", err)
+		postMergeHook := filepath.Join(hooksDir, "post-merge")
+		if err := os.WriteFile(postMergeHook, []byte(hookScript), 0o755); err != nil {
+			t.Fatalf("write post-merge hook: %v", err)
 		}
 
 		repoB := config.RepoConfig{
@@ -338,7 +339,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 
 		// Remove native slow hook, then verify next sync runs PostPullHook even though behind==0 now.
-		_ = os.Remove(postCheckoutHook)
+		_ = os.Remove(postMergeHook)
 		_, _ = r.Run(ctx, cloneB, r.LocalTimeout, "config", "--unset", "core.hooksPath")
 		rep2, err := sB.SyncOnce(ctx, repoB, cfg)
 		if err != nil || rep2.State != StateSynced {
@@ -349,7 +350,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 	})
 
-	t.Run("Interrupted pull followed by manual commit without remote merge skips PostPullHook", func(t *testing.T) {
+	t.Run("ManualCommitSkipsPostPullHook", func(t *testing.T) {
 		_, cloneA, cloneB, r := setupTwoClones(t)
 		sA := New(r)
 		sB := New(r)
@@ -418,7 +419,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 	})
 
-	t.Run("ResolveKeepLocal preserves PendingPostPull and verifies conflict metadata", func(t *testing.T) {
+	t.Run("ResolveKeepLocalMetadata", func(t *testing.T) {
 		_, cloneA, cloneB, r := setupTwoClones(t)
 		sA := New(r)
 		sB := New(r)
@@ -522,7 +523,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 	})
 
-	t.Run("Legacy string pending_delete_conflict decodes and keeps PendingPostPull without blind delete", func(t *testing.T) {
+	t.Run("LegacyPendingCleanup", func(t *testing.T) {
 		dir := t.TempDir()
 		raw := `{"pending_post_pull":true,"pending_delete_conflict":"sync-conflict/legacy-branch"}`
 		if err := os.WriteFile(filepath.Join(dir, pendingStateFileName), []byte(raw), 0o644); err != nil {
@@ -547,10 +548,86 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}) {
 			t.Fatal("legacy string cleanup state must never authorize blind delete")
 		}
+
+		// Legacy remote_url object format: resumes safely on matching single-URL remote without replaying tree.
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		sA := New(r)
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatalf("write doc.txt: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A: %v", err)
+		}
+		if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+			t.Fatalf("sync B: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("remote\n"), 0o644); err != nil {
+			t.Fatalf("write remote: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneB, "doc.txt"), []byte("local-old\n"), 0o644); err != nil {
+			t.Fatalf("write local-old: %v", err)
+		}
+		rep, err := sB.SyncOnce(ctx, repoB, cfg)
+		if err != nil || rep.ConflictBranch == "" {
+			t.Fatalf("expected conflict branch, got rep=%+v err=%v", rep, err)
+		}
+		// Advance pinned branch after conflict so replaying local-old would clobber newer remote work.
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("newer-main\n"), 0o644); err != nil {
+			t.Fatalf("write newer-main: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A3: %v", err)
+		}
+		if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+			t.Fatalf("sync B2: %v", err)
+		}
+		gitDirB, err := r.GitDir(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("GitDir B: %v", err)
+		}
+		conflictSHA, err := r.RevParse(ctx, cloneB, "refs/heads/"+rep.ConflictBranch)
+		if err != nil {
+			t.Fatalf("RevParse conflict: %v", err)
+		}
+		fetchURL, err := r.RemoteURL(ctx, cloneB, repoB.Remote)
+		if err != nil {
+			t.Fatalf("RemoteURL: %v", err)
+		}
+		// Write legacy object containing remote_url (mismatching first -> refuses replay and preserves backup).
+		badLegacy := `{"pending_delete_conflict":{"branch":"` + rep.ConflictBranch + `","remote":"origin","remote_url":"https://other.invalid/repo.git","branch_sha":"` + conflictSHA + `","pinned_ref":"main"}}`
+		if err := os.WriteFile(filepath.Join(gitDirB, pendingStateFileName), []byte(badLegacy), 0o644); err != nil {
+			t.Fatalf("write mismatched legacy state: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, rep.ConflictBranch); err == nil {
+			t.Fatal("expected mismatched legacy record to refuse replay and keep backup")
+		}
+		// Now write matching legacy remote_url record -> resumes cleanup without replaying local-old over newer-main.
+		goodLegacy := `{"pending_delete_conflict":{"branch":"` + rep.ConflictBranch + `","remote":"origin","remote_url":"` + strings.ReplaceAll(fetchURL, `\`, `\\`) + `","branch_sha":"` + conflictSHA + `","pinned_ref":"main"}}`
+		if err := os.WriteFile(filepath.Join(gitDirB, pendingStateFileName), []byte(goodLegacy), 0o644); err != nil {
+			t.Fatalf("write matching legacy state: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, rep.ConflictBranch); err != nil {
+			t.Fatalf("expected matching legacy remote_url cleanup to succeed: %v", err)
+		}
+		docAfter, err := os.ReadFile(filepath.Join(cloneB, "doc.txt"))
+		if err != nil {
+			t.Fatalf("read doc.txt: %v", err)
+		}
+		if strings.TrimSpace(string(docAfter)) != "newer-main" {
+			t.Fatalf("expected resumed legacy cleanup NOT to overwrite newer-main, got %q", string(docAfter))
+		}
 	})
 
-	t.Run("RemoteDestinationID strips credentials and ResolveKeepLocal handles pushurl vs multi-pushurl", func(t *testing.T) {
+	t.Run("DestIDAndHiddenRefDenyDeletes", func(t *testing.T) {
 		bareDir, cloneA, cloneB, r := setupTwoClones(t)
+		_ = cloneA
 		secretURL := "https://alice:super-secret-token@example.com/org/repo.git?token=secret#frag"
 		idWithSecret := gitexec.RemoteDestinationID(secretURL)
 		idPlain := gitexec.RemoteDestinationID("https://example.com/org/repo.git")
@@ -558,10 +635,42 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("destination ID leaked credential: %q", idWithSecret)
 		}
 		if idWithSecret != idPlain {
-			t.Fatalf("expected credential-stripped IDs to match: %q vs %q", idWithSecret, idPlain)
+			t.Fatalf("expected credential-stripped HTTP IDs to match: %q vs %q", idWithSecret, idPlain)
 		}
-		if gitexec.RemoteDestinationID("git@github.com:org/repo.git") != gitexec.RemoteDestinationID("github.com:org/repo.git") {
-			t.Fatal("expected SCP-style user@host:path to strip username consistently")
+		if gitexec.RemoteDestinationID("ssh://alice:pw@host/repo.git") != gitexec.RemoteDestinationID("ssh://alice@host/repo.git") {
+			t.Fatal("expected ssh:// URL to keep username and strip password")
+		}
+		if gitexec.RemoteDestinationID("alice@host:repo.git") == gitexec.RemoteDestinationID("bob@host:repo.git") {
+			t.Fatal("expected distinct IDs for different SSH accounts")
+		}
+		if gitexec.RemoteDestinationID("git@github.com:org/repo.git") == gitexec.RemoteDestinationID("github.com:org/repo.git") {
+			t.Fatal("expected SSH account-prefixed SCP URL to differ from host-only SCP URL")
+		}
+
+		// Hidden refs + receive.denyDeletes on remote must fail ResolveKeepLocal and retain local backup.
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+		if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+			t.Fatalf("sync B: %v", err)
+		}
+		if _, err := r.Run(ctx, bareDir, r.LocalTimeout, "config", "receive.denyDeletes", "true"); err != nil {
+			t.Fatalf("set denyDeletes: %v", err)
+		}
+		if _, err := r.Run(ctx, bareDir, r.LocalTimeout, "config", "uploadpack.hideRefs", "refs/heads/sync-conflict/"); err != nil {
+			t.Fatalf("set hideRefs: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "branch", "sync-conflict/deny-test"); err != nil {
+			t.Fatalf("create local branch: %v", err)
+		}
+		if _, err := r.Push(ctx, cloneB, "origin", "sync-conflict/deny-test"); err != nil {
+			t.Fatalf("push conflict branch: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, "sync-conflict/deny-test"); err == nil {
+			t.Fatal("expected ResolveKeepLocal to fail when remote denies deletes even if ref is hidden")
+		}
+		if exists, err := r.LocalBranchExists(ctx, cloneB, "sync-conflict/deny-test"); err != nil || !exists {
+			t.Fatalf("expected local conflict branch retained on failed remote delete (exists=%v err=%v)", exists, err)
 		}
 
 		// Multi-pushurl remote refuses ambiguous cleanup.
@@ -575,18 +684,19 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "remote", "set-url", "--push", "--add", "origin", secondBare); err != nil {
 			t.Fatalf("add pushurl 2: %v", err)
 		}
-		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "branch", "sync-conflict/multi-test"); err != nil {
-			t.Fatalf("create branch: %v", err)
-		}
-		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
-		if err := ResolveKeepLocal(ctx, r, repoB, "sync-conflict/multi-test"); err == nil || !strings.Contains(err.Error(), "push URLs") {
-			t.Fatalf("expected ambiguous multi-pushurl error, got %v (cloneA=%s)", err, cloneA)
+		if err := ResolveKeepLocal(ctx, r, repoB, "sync-conflict/deny-test"); err == nil || !strings.Contains(err.Error(), "push URLs") {
+			t.Fatalf("expected ambiguous multi-pushurl error, got %v", err)
 		}
 	})
 
-	t.Run("Cancellable state lock respects canceled context and attempt ownership guards concurrent recovery", func(t *testing.T) {
+	t.Run("AttemptOwnershipAndForkPoint", func(t *testing.T) {
 		_, cloneA, cloneB, r := setupTwoClones(t)
-		_ = cloneA
+		sA := New(r)
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
 		gitDirB, err := r.GitDir(ctx, cloneB)
 		if err != nil {
 			t.Fatalf("GitDir B: %v", err)
@@ -595,8 +705,6 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RevParseHead B: %v", err)
 		}
-
-		// Simulate concurrent attempt overwriting before reconcile writes.
 		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
 			st.PullAttemptID = "attempt-2"
 			st.PullAttemptFromHead = headB
@@ -606,7 +714,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("seed attempt-2: %v", err)
 		}
 		var out pendingSyncState
-		if err := New(r).reconcilePullAttempt(ctx, cloneB, gitDirB, &out, "attempt-1", headB, headB, true); err != nil {
+		if err := sB.reconcilePullAttempt(ctx, cloneB, gitDirB, &out, "attempt-1", headB, headB, true); err != nil {
 			t.Fatalf("reconcilePullAttempt mismatch ID: %v", err)
 		}
 		st, err := loadPendingState(ctx, gitDirB)
@@ -616,30 +724,115 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if st.PullAttemptID != "attempt-2" {
 			t.Fatalf("expected attempt-2 to remain untouched, got %+v", st)
 		}
+		if _, err := updatePendingState(ctx, gitDirB, func(s *pendingSyncState) {
+			s.PullAttemptID = ""
+			s.PullAttemptFromHead = ""
+			s.PullAttemptTargetHead = ""
+			s.PullAttemptWantPostPull = false
+		}); err != nil {
+			t.Fatalf("clear seeded attempt: %v", err)
+		}
 
-		// Canceled context fails promptly when exclusive lock is held.
-		heldDone := make(chan struct{})
+		// Fork-point rebase: A -> B pushed, B adds local L, A rewrites B -> C with reset --hard + push -f.
+		// SyncOnce in B must replay only L onto C without resurrecting dropped commit B.
+		if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+			t.Fatalf("write b.txt: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A (B): %v", err)
+		}
+		if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+			t.Fatalf("sync B (B): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneB, "local.txt"), []byte("local L\n"), 0o644); err != nil {
+			t.Fatalf("write local.txt: %v", err)
+		}
+		if err := r.StagePath(ctx, cloneB, "local.txt"); err != nil {
+			t.Fatalf("stage local.txt: %v", err)
+		}
+		if err := r.Commit(ctx, cloneB, "local L"); err != nil {
+			t.Fatalf("commit local L: %v", err)
+		}
+		if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+			t.Fatalf("reset cloneA back to A: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneA, "c.txt"), []byte("new C\n"), 0o644); err != nil {
+			t.Fatalf("write c.txt: %v", err)
+		}
+		if err := r.StagePath(ctx, cloneA, "c.txt"); err != nil {
+			t.Fatalf("stage c.txt: %v", err)
+		}
+		if err := r.Commit(ctx, cloneA, "new C"); err != nil {
+			t.Fatalf("commit C: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+			t.Fatalf("force push C: %v", err)
+		}
+		repFP, err := sB.SyncOnce(ctx, repoB, cfg)
+		if err != nil || repFP.State != StateSynced {
+			t.Fatalf("fork-point SyncOnce failed: rep=%+v err=%v", repFP, err)
+		}
+		if _, err := os.Stat(filepath.Join(cloneB, "b.txt")); !os.IsNotExist(err) {
+			t.Fatalf("expected dropped commit b.txt not to be replayed, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cloneB, "c.txt")); err != nil {
+			t.Fatalf("expected c.txt present, err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cloneB, "local.txt")); err != nil {
+			t.Fatalf("expected local.txt replayed, err=%v", err)
+		}
+
+		// InitUnbornBranch refuses to reset a branch that already acquired a commit.
+		if _, err := r.InitUnbornBranch(ctx, cloneB, "main", headB); err == nil {
+			t.Fatal("expected InitUnbornBranch to refuse existing branch")
+		}
+	})
+
+	t.Run("StateLockCancel", func(t *testing.T) {
+		dir := t.TempDir()
+		canceledCtx, cancelNow := context.WithCancel(ctx)
+		cancelNow()
+		callbackRan := false
+		_, err := updatePendingState(canceledCtx, dir, func(s *pendingSyncState) {
+			callbackRan = true
+			s.PendingPostPull = true
+		})
+		if !errors.Is(err, context.Canceled) || callbackRan {
+			t.Fatalf("expected context.Canceled without running callback, err=%v ran=%v", err, callbackRan)
+		}
+
+		errCh := make(chan error, 1)
 		releaseCh := make(chan struct{})
 		readyCh := make(chan struct{})
 		go func() {
-			defer close(heldDone)
-			_ = withStateLock(ctx, gitDirB, true, func() error {
+			errCh <- withStateLock(ctx, dir, true, func() error {
 				close(readyCh)
 				<-releaseCh
 				return nil
 			})
 		}()
-		<-readyCh
-		cancelCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		defer cancel()
-		if _, err := updatePendingState(cancelCtx, gitDirB, func(s *pendingSyncState) {
-			s.PendingPostPull = true
-		}); err == nil {
-			close(releaseCh)
-			<-heldDone
-			t.Fatal("expected lock acquisition to abort on canceled context")
+		select {
+		case <-readyCh:
+		case holderErr := <-errCh:
+			t.Fatalf("holder failed to acquire state lock: %v", holderErr)
 		}
+
+		start := time.Now()
+		waitCtx, cancelWait := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancelWait()
+		_, waitErr := updatePendingState(waitCtx, dir, func(s *pendingSyncState) {
+			s.PendingPostPull = true
+		})
+		elapsed := time.Since(start)
 		close(releaseCh)
-		<-heldDone
+		if holderErr := <-errCh; holderErr != nil {
+			t.Fatalf("holder unlock/execution error: %v", holderErr)
+		}
+		if !errors.Is(waitErr, context.DeadlineExceeded) {
+			t.Fatalf("expected wrapped context.DeadlineExceeded, got %v", waitErr)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("expected bounded deadline wait < 2s, took %v", elapsed)
+		}
 	})
 }
