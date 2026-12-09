@@ -228,10 +228,11 @@ func (d *Daemon) AllPaused() bool {
 // Ping implements ipc.Handler.
 func (d *Daemon) Ping() ipc.PingResponse {
 	return ipc.PingResponse{
-		PID:        os.Getpid(),
-		Version:    d.version,
-		StartedAt:  d.startedAt,
-		ConfigPath: d.cfgPath,
+		PID:                os.Getpid(),
+		Version:            d.version,
+		StartedAt:          d.startedAt,
+		ConfigPath:         d.cfgPath,
+		SupportsPathTarget: true,
 	}
 }
 

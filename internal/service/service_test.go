@@ -67,6 +67,46 @@ func TestLaunchdJobMatchesTarget(t *testing.T) {
 		}
 	})
 
+	t.Run("matches inherited environment REPOKEEP_CONFIG and gives environment precedence", func(t *testing.T) {
+		inhOnly := `
+	pid = 8888
+	arguments = {
+		/usr/local/bin/repokeep
+		daemon
+	}
+	inherited environment = {
+		REPOKEEP_CONFIG => /Users/alice/.config/repokeep/work.toml
+	}
+`
+		if !launchdJobMatchesTarget(inhOnly, 4242, altCfg, defCfg, false) {
+			t.Fatal("expected inherited REPOKEEP_CONFIG match to return true")
+		}
+		if launchdJobMatchesTarget(inhOnly, 4242, defCfg, defCfg, true) {
+			t.Fatal("expected inherited REPOKEEP_CONFIG job NOT to fall back to default config")
+		}
+
+		// Job environment takes precedence over inherited environment regardless of block order.
+		inhFirst := `
+	pid = 8888
+	arguments = {
+		/usr/local/bin/repokeep
+		daemon
+	}
+	inherited environment = {
+		REPOKEEP_CONFIG => /Users/alice/.config/repokeep/config.toml
+	}
+	environment = {
+		REPOKEEP_CONFIG => /Users/alice/.config/repokeep/work.toml
+	}
+`
+		if !launchdJobMatchesTarget(inhFirst, 4242, altCfg, defCfg, false) {
+			t.Fatal("expected job environment to override inherited environment regardless of order")
+		}
+		if launchdJobMatchesTarget(inhFirst, 4242, defCfg, defCfg, true) {
+			t.Fatal("expected job environment precedence to reject inherited default config")
+		}
+	})
+
 	t.Run("falls back to preConfirmed when arguments block omitted", func(t *testing.T) {
 		out := "pid = 7777\nstate = running\n"
 		if !launchdJobMatchesTarget(out, 4242, altCfg, defCfg, true) {

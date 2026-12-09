@@ -92,8 +92,8 @@ func Install(binaryPath, configPath string) error {
 }
 
 // OwnsPID reports false on Windows where launchd is unused.
-func OwnsPID(targetPID int) bool {
-	return false
+func OwnsPID(targetPID int) (bool, error) {
+	return false, nil
 }
 
 // StopLoaded is a no-op on Windows where the Run key does not respawn exited processes.

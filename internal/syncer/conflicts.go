@@ -124,35 +124,32 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 	if err != nil {
 		return fmt.Errorf("resolve local conflict branch %s: %w", conflictBranch, err)
 	}
-	remoteURL, err := runner.RemoteURL(ctx, repo.Path, repo.Remote)
+	pushURLs, err := runner.RemotePushURLs(ctx, repo.Path, repo.Remote)
 	if err != nil {
-		return fmt.Errorf("resolve remote url for %s: %w", repo.Remote, err)
+		return fmt.Errorf("resolve push url for %s: %w", repo.Remote, err)
+	}
+	if len(pushURLs) == 0 {
+		return fmt.Errorf("remote %s has no push URL configured", repo.Remote)
+	}
+	if len(pushURLs) > 1 {
+		return fmt.Errorf("remote %s has %d push URLs; refusing ambiguous conflict cleanup", repo.Remote, len(pushURLs))
 	}
 	expectedCleanup := pendingConflictCleanup{
-		Branch:    conflictBranch,
-		Remote:    repo.Remote,
-		RemoteURL: remoteURL,
-		BranchSHA: conflictSHA,
-		PinnedRef: repo.Branch,
+		Branch:     conflictBranch,
+		Remote:     repo.Remote,
+		PushDestID: gitexec.RemoteDestinationID(pushURLs[0]),
+		BranchSHA:  conflictSHA,
+		PinnedRef:  repo.Branch,
 	}
 
-	st, err := loadPendingState(gitDir)
+	st, err := loadPendingState(ctx, gitDir)
 	if err != nil {
 		return err
 	}
 
 	resumedCleanup := st.PendingDeleteConflict.matches(expectedCleanup)
-	if resumedCleanup {
-		exists, remoteSHA, _, err := runner.RemoteBranchExists(ctx, repo.Path, repo.Remote, conflictBranch)
-		if err != nil {
-			return fmt.Errorf("inspect remote conflict branch %s/%s: %w", repo.Remote, conflictBranch, err)
-		}
-		if exists && remoteSHA != conflictSHA {
-			return fmt.Errorf("remote conflict branch %s/%s changed since publication (expected %s, got %s); refusing blind delete", repo.Remote, conflictBranch, conflictSHA, remoteSHA)
-		}
-	}
 
-	// If a prior attempt already pushed the exact resolution for this remote/SHA and failed
+	// If a prior attempt already pushed the exact resolution for this push destination/SHA and failed
 	// only during branch cleanup, resume cleanup without re-applying over newer commits.
 	if !resumedCleanup {
 		entries, err := runner.StatusPaths(ctx, repo.Path)
@@ -182,20 +179,20 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 			return fmt.Errorf("push conflict resolution: %w", err)
 		}
 		cleanupCopy := expectedCleanup
-		if _, err := updatePendingState(gitDir, func(cur *pendingSyncState) {
+		if _, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
 			cur.PendingDeleteConflict = &cleanupCopy
 		}); err != nil {
 			return fmt.Errorf("persist conflict cleanup state: %w", err)
 		}
 	}
 
-	if err := deleteRemoteConflictBranch(ctx, runner, repo, conflictBranch); err != nil {
+	if err := deleteRemoteConflictBranchIfMatch(ctx, runner, repo, pushURLs[0], conflictBranch, conflictSHA); err != nil {
 		return err
 	}
 	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
 		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
 	}
-	if _, err := updatePendingState(gitDir, func(cur *pendingSyncState) {
+	if _, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
 		if cur.PendingDeleteConflict.matches(expectedCleanup) {
 			cur.PendingDeleteConflict = nil
 		}
@@ -203,6 +200,29 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		return fmt.Errorf("clear conflict cleanup state: %w", err)
 	}
 	return nil
+}
+
+func deleteRemoteConflictBranchIfMatch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, pushURL, conflictBranch, expectedSHA string) error {
+	res, err := runner.DeleteRemoteBranchIfMatch(ctx, repo.Path, repo.Remote, conflictBranch, expectedSHA)
+	if err == nil {
+		return nil
+	}
+	stderr := strings.ToLower(res.Stderr)
+	if strings.Contains(stderr, "remote ref does not exist") {
+		return nil
+	}
+	if !gitexec.IsNetworkError(res.Stderr) {
+		exists, remoteSHA, _, checkErr := runner.RemoteBranchExistsAtURL(ctx, repo.Path, pushURL, conflictBranch)
+		if checkErr == nil {
+			if !exists {
+				return nil
+			}
+			if remoteSHA != expectedSHA {
+				return fmt.Errorf("remote conflict branch %s/%s changed (expected %s, got %s); keeping local backup: %w", repo.Remote, conflictBranch, expectedSHA, remoteSHA, err)
+			}
+		}
+	}
+	return fmt.Errorf("delete remote conflict branch %s/%s: %w", repo.Remote, conflictBranch, err)
 }
 
 func deleteRemoteConflictBranch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {

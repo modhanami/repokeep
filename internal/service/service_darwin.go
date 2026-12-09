@@ -189,17 +189,24 @@ func isLaunchdJobLoaded(domain string) (bool, error) {
 }
 
 // OwnsPID reports whether the currently loaded launchd job holds targetPID.
-func OwnsPID(targetPID int) bool {
+func OwnsPID(targetPID int) (bool, error) {
 	if targetPID <= 0 {
-		return false
+		return false, nil
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	out, err := exec.Command("launchctl", "print", domain+"/"+ServiceLabel).CombinedOutput()
 	if err != nil {
-		return false
+		if isLaunchdNotLoaded(out) {
+			return false, nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || exitErr.ExitCode() == 3) {
+			return false, nil
+		}
+		return false, fmt.Errorf("check launchd job ownership: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	info := parseLaunchctlPrint(string(out))
-	return info.pid == targetPID
+	return info.pid == targetPID, nil
 }
 
 // StopLoaded unloads the current-session launchd job only when it belongs to the

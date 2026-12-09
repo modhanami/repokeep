@@ -243,7 +243,11 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 	var ownsLaunchd bool
 	var defaultCfgPath string
 	if runtime.GOOS == "darwin" {
-		ownsLaunchd = service.OwnsPID(ping.PID)
+		var ownsErr error
+		ownsLaunchd, ownsErr = service.OwnsPID(ping.PID)
+		if ownsErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not check launchd job ownership: %v\n", ownsErr)
+		}
 		defaultCfgPath, _ = config.DefaultPath()
 	}
 	if _, err := client.Shutdown(ctx); err != nil {

@@ -37,12 +37,17 @@ func configureHookCmd(cmd *exec.Cmd, command string) func() error {
 			CreationFlags: createNoWindow,
 		}
 		if err := killCmd.Run(); err != nil {
-			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			killErr := cmd.Process.Kill()
+			if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
 				return errors.Join(
 					fmt.Errorf("taskkill pid %d: %w", cmd.Process.Pid, err),
 					fmt.Errorf("process kill pid %d: %w", cmd.Process.Pid, killErr),
 				)
 			}
+			if errors.Is(killErr, os.ErrProcessDone) && !errors.Is(err, exec.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("taskkill pid %d failed (process tree cleanup incomplete): %w", cmd.Process.Pid, err)
 		}
 		return nil
 	}

@@ -3,17 +3,24 @@
 package syncer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-func withStateLock(gitDir string, exclusive bool, fn func() error) error {
+const stateLockWaitTimeout = 10 * time.Second
+
+func withStateLock(ctx context.Context, gitDir string, exclusive bool, fn func() error) error {
 	if gitDir == "" {
 		return fn()
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	lockPath := filepath.Join(gitDir, pendingStateFileName+".lock")
 	if exclusive {
@@ -22,7 +29,7 @@ func withStateLock(gitDir string, exclusive bool, fn func() error) error {
 			return fmt.Errorf("open sync state lock %s: %w", lockPath, err)
 		}
 		defer f.Close()
-		return runWithWindowsStateLock(f, lockPath, true, fn)
+		return runWithWindowsStateLock(ctx, f, lockPath, true, fn)
 	}
 	f, err := os.Open(lockPath)
 	if err != nil {
@@ -32,18 +39,34 @@ func withStateLock(gitDir string, exclusive bool, fn func() error) error {
 		return fmt.Errorf("open sync state lock %s: %w", lockPath, err)
 	}
 	defer f.Close()
-	return runWithWindowsStateLock(f, lockPath, false, fn)
+	return runWithWindowsStateLock(ctx, f, lockPath, false, fn)
 }
 
-func runWithWindowsStateLock(f *os.File, lockPath string, exclusive bool, fn func() error) error {
-	var flags uint32
+func runWithWindowsStateLock(ctx context.Context, f *os.File, lockPath string, exclusive bool, fn func() error) error {
+	lockCtx, cancel := context.WithTimeout(ctx, stateLockWaitTimeout)
+	defer cancel()
+
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
-		flags = windows.LOCKFILE_EXCLUSIVE_LOCK
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
 	}
-	var ol windows.Overlapped
 	handle := windows.Handle(f.Fd())
-	if err := windows.LockFileEx(handle, flags, 0, 1, 0, &ol); err != nil {
-		return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+	for {
+		var ol windows.Overlapped
+		err := windows.LockFileEx(handle, flags, 0, 1, 0, &ol)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return fmt.Errorf("lock sync state %s: %w", lockPath, err)
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-lockCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("lock sync state %s: %w", lockPath, lockCtx.Err())
+		case <-timer.C:
+		}
 	}
 	defer func() {
 		var uol windows.Overlapped

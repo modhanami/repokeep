@@ -1,58 +1,111 @@
 package syncer
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const pendingStateFileName = "repokeep-state.json"
 
 type pendingConflictCleanup struct {
-	Branch    string `json:"branch,omitempty"`
-	Remote    string `json:"remote,omitempty"`
-	RemoteURL string `json:"remote_url,omitempty"`
-	BranchSHA string `json:"branch_sha,omitempty"`
-	PinnedRef string `json:"pinned_ref,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Remote     string `json:"remote,omitempty"`
+	PushDestID string `json:"push_dest_id,omitempty"`
+	BranchSHA  string `json:"branch_sha,omitempty"`
+	PinnedRef  string `json:"pinned_ref,omitempty"`
 }
 
 func (c *pendingConflictCleanup) matches(other pendingConflictCleanup) bool {
-	if c == nil {
+	if c == nil || c.Branch == "" || c.Remote == "" || c.PushDestID == "" || c.BranchSHA == "" || c.PinnedRef == "" {
 		return false
 	}
-	return c.Branch == other.Branch &&
-		c.Remote == other.Remote &&
-		c.RemoteURL == other.RemoteURL &&
-		c.BranchSHA == other.BranchSHA &&
-		c.PinnedRef == other.PinnedRef
+	return *c == other
 }
 
 type pendingSyncState struct {
 	PendingLFSPull          bool                    `json:"pending_lfs_pull,omitempty"`
 	PendingPostPull         bool                    `json:"pending_post_pull,omitempty"`
+	PullAttemptID           string                  `json:"pull_attempt_id,omitempty"`
 	PullAttemptFromHead     string                  `json:"pull_attempt_from_head,omitempty"`
 	PullAttemptTargetHead   string                  `json:"pull_attempt_target_head,omitempty"`
 	PullAttemptWantPostPull bool                    `json:"pull_attempt_want_post_pull,omitempty"`
 	PendingDeleteConflict   *pendingConflictCleanup `json:"pending_delete_conflict,omitempty"`
 }
 
+func (s *pendingSyncState) UnmarshalJSON(data []byte) error {
+	type pendingSyncStateWire struct {
+		PendingLFSPull          bool            `json:"pending_lfs_pull,omitempty"`
+		PendingPostPull         bool            `json:"pending_post_pull,omitempty"`
+		PullAttemptID           string          `json:"pull_attempt_id,omitempty"`
+		PullAttemptFromHead     string          `json:"pull_attempt_from_head,omitempty"`
+		PullAttemptTargetHead   string          `json:"pull_attempt_target_head,omitempty"`
+		PullAttemptWantPostPull bool            `json:"pull_attempt_want_post_pull,omitempty"`
+		PendingDeleteConflict   json.RawMessage `json:"pending_delete_conflict,omitempty"`
+	}
+	var w pendingSyncStateWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	var cleanup *pendingConflictCleanup
+	trimmed := bytes.TrimSpace(w.PendingDeleteConflict)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var legacyBranch string
+		if err := json.Unmarshal(trimmed, &legacyBranch); err == nil {
+			if legacyBranch != "" {
+				cleanup = &pendingConflictCleanup{Branch: legacyBranch}
+			}
+		} else {
+			var obj pendingConflictCleanup
+			if err := json.Unmarshal(trimmed, &obj); err != nil {
+				return err
+			}
+			cleanup = &obj
+		}
+	}
+	*s = pendingSyncState{
+		PendingLFSPull:          w.PendingLFSPull,
+		PendingPostPull:         w.PendingPostPull,
+		PullAttemptID:           w.PullAttemptID,
+		PullAttemptFromHead:     w.PullAttemptFromHead,
+		PullAttemptTargetHead:   w.PullAttemptTargetHead,
+		PullAttemptWantPostPull: w.PullAttemptWantPostPull,
+		PendingDeleteConflict:   cleanup,
+	}
+	return nil
+}
+
 func (s pendingSyncState) empty() bool {
 	return !s.PendingLFSPull &&
 		!s.PendingPostPull &&
+		s.PullAttemptID == "" &&
 		s.PullAttemptFromHead == "" &&
 		s.PullAttemptTargetHead == "" &&
 		!s.PullAttemptWantPostPull &&
 		s.PendingDeleteConflict == nil
 }
 
-func loadPendingState(gitDir string) (pendingSyncState, error) {
+func newAttemptID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+func loadPendingState(ctx context.Context, gitDir string) (pendingSyncState, error) {
 	if gitDir == "" {
 		return pendingSyncState{}, nil
 	}
 	var st pendingSyncState
-	err := withStateLock(gitDir, false, func() error {
+	err := withStateLock(ctx, gitDir, false, func() error {
 		var readErr error
 		st, readErr = loadPendingStateLocked(gitDir)
 		return readErr
@@ -76,7 +129,7 @@ func loadPendingStateLocked(gitDir string) (pendingSyncState, error) {
 	return st, nil
 }
 
-func updatePendingState(gitDir string, mutate func(*pendingSyncState)) (pendingSyncState, error) {
+func updatePendingState(ctx context.Context, gitDir string, mutate func(*pendingSyncState)) (pendingSyncState, error) {
 	if gitDir == "" {
 		var st pendingSyncState
 		if mutate != nil {
@@ -85,7 +138,7 @@ func updatePendingState(gitDir string, mutate func(*pendingSyncState)) (pendingS
 		return st, nil
 	}
 	var updated pendingSyncState
-	err := withStateLock(gitDir, true, func() error {
+	err := withStateLock(ctx, gitDir, true, func() error {
 		st, err := loadPendingStateLocked(gitDir)
 		if err != nil {
 			return err

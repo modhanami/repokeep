@@ -2,6 +2,8 @@ package ipc
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,12 @@ import (
 
 	"github.com/modhanami/repokeep/internal/logging"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
 
 type reviewFakeHandler struct {
 	logger   *logging.Logger
@@ -155,6 +163,42 @@ func TestReviewFixesIPC(t *testing.T) {
 		}
 		if err := srv.Close(context.Background()); err != nil {
 			t.Fatalf("Close before Serve: %v", err)
+		}
+	})
+
+	t.Run("Path-targeted requests reject legacy daemon without SupportsPathTarget", func(t *testing.T) {
+		postCalled := false
+		c := &Client{
+			configPath: "legacy.toml",
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet && r.URL.Path == "/ping" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(`{"pid":99,"version":"0.1.0","config_path":"legacy.toml"}`)),
+							Header:     make(http.Header),
+						}, nil
+					}
+					postCalled = true
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			},
+		}
+		if _, err := c.SyncPath(context.Background(), "/tmp/repo-b"); !errors.Is(err, ErrPathTargetUnsupported) {
+			t.Fatalf("SyncPath err = %v, want ErrPathTargetUnsupported", err)
+		}
+		if _, err := c.PausePath(context.Background(), "/tmp/repo-b"); !errors.Is(err, ErrPathTargetUnsupported) {
+			t.Fatalf("PausePath err = %v, want ErrPathTargetUnsupported", err)
+		}
+		if _, err := c.ResumePath(context.Background(), "/tmp/repo-b"); !errors.Is(err, ErrPathTargetUnsupported) {
+			t.Fatalf("ResumePath err = %v, want ErrPathTargetUnsupported", err)
+		}
+		if postCalled {
+			t.Fatal("expected no POST request when daemon lacks SupportsPathTarget")
 		}
 	})
 }

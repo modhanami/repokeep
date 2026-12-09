@@ -7,7 +7,7 @@ import "errors"
 var errUnsupportedOS = errors.New("repokeep login service supports macOS and Windows only")
 
 func Install(binaryPath, configPath string) error { return errUnsupportedOS }
-func OwnsPID(targetPID int) bool                  { return false }
+func OwnsPID(targetPID int) (bool, error) { return false, nil }
 func StopLoaded(targetPID int, configPath, defaultConfigPath string, preConfirmed bool) error {
 	return nil
 }

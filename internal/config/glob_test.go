@@ -34,6 +34,9 @@ func TestMatchIgnoreGlob(t *testing.T) {
 		{"anotes.txt", "[!]]*.txt", true},
 		{"!a.txt", "[]!][!a]*.txt", false},
 		{"!b.txt", "[]!][!a]*.txt", true},
+		{"!notes.txt", "[]!]*.txt", true},
+		{"]notes.txt", "[]!]*.txt", true},
+		{"anotes.txt", "[]!]*.txt", false},
 		{strings.Repeat("a/", 25) + "b", strings.Repeat("**/a/", 8) + "z", false},
 		{"nested/debug.dat", "", false},
 	}

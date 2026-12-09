@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/modhanami/repokeep/internal/logging"
 )
+
+// ErrPathTargetUnsupported indicates the running daemon predates path-targeted IPC support.
+var ErrPathTargetUnsupported = errors.New("running repokeep daemon does not support path-targeted requests; restart the daemon (`repokeep stop && repokeep start`)")
 
 // Client talks to a running repokeep daemon over local IPC.
 type Client struct {
@@ -100,8 +105,25 @@ func (c *Client) Sync(ctx context.Context, target string) (SyncResponse, error) 
 	return out, err
 }
 
+func (c *Client) ensurePathTargetSupport(ctx context.Context) error {
+	ping, err := c.Ping(ctx)
+	if err != nil {
+		return err
+	}
+	if !ping.SupportsPathTarget {
+		return ErrPathTargetUnsupported
+	}
+	return nil
+}
+
 // SyncPath requests an immediate sync for a specific normalized repository path.
 func (c *Client) SyncPath(ctx context.Context, repoPath string) (SyncResponse, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return SyncResponse{}, errors.New("repository path must not be empty")
+	}
+	if err := c.ensurePathTargetSupport(ctx); err != nil {
+		return SyncResponse{}, err
+	}
 	var out SyncResponse
 	err := c.doJSON(ctx, http.MethodPost, "/sync", TargetRequest{Path: repoPath}, &out)
 	return out, err
@@ -123,6 +145,12 @@ func (c *Client) Pause(ctx context.Context, target string) (ActionResponse, erro
 
 // PausePath pauses a specific repository path.
 func (c *Client) PausePath(ctx context.Context, repoPath string) (ActionResponse, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return ActionResponse{}, errors.New("repository path must not be empty")
+	}
+	if err := c.ensurePathTargetSupport(ctx); err != nil {
+		return ActionResponse{}, err
+	}
 	var out ActionResponse
 	err := c.doJSON(ctx, http.MethodPost, "/pause", TargetRequest{Path: repoPath}, &out)
 	return out, err
@@ -137,6 +165,12 @@ func (c *Client) Resume(ctx context.Context, target string) (ActionResponse, err
 
 // ResumePath resumes a specific repository path.
 func (c *Client) ResumePath(ctx context.Context, repoPath string) (ActionResponse, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return ActionResponse{}, errors.New("repository path must not be empty")
+	}
+	if err := c.ensurePathTargetSupport(ctx); err != nil {
+		return ActionResponse{}, err
+	}
 	var out ActionResponse
 	err := c.doJSON(ctx, http.MethodPost, "/resume", TargetRequest{Path: repoPath}, &out)
 	return out, err

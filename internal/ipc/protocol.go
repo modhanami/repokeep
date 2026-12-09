@@ -17,10 +17,11 @@ var ErrAlreadyRunning = errors.New("repokeep daemon is already running")
 
 // PingResponse is returned by GET /ping.
 type PingResponse struct {
-	PID        int       `json:"pid"`
-	Version    string    `json:"version"`
-	StartedAt  time.Time `json:"started_at"`
-	ConfigPath string    `json:"config_path"`
+	PID                int       `json:"pid"`
+	Version            string    `json:"version"`
+	StartedAt          time.Time `json:"started_at"`
+	ConfigPath         string    `json:"config_path"`
+	SupportsPathTarget bool      `json:"supports_path_target,omitempty"`
 }
 
 // RepoStatus reports live runtime + git state for one watched repository.

@@ -3,9 +3,12 @@ package gitexec
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -361,6 +364,12 @@ func (r *Runner) DeleteRemoteBranch(ctx context.Context, dir, remote, branch str
 	return r.Run(ctx, dir, r.NetworkTimeout, "push", remote, "--delete", branch)
 }
 
+// DeleteRemoteBranchIfMatch deletes refs/heads/<branch> on remote only if it still points at expectedSHA.
+func (r *Runner) DeleteRemoteBranchIfMatch(ctx context.Context, dir, remote, branch, expectedSHA string) (Result, error) {
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedSHA)
+	return r.Run(ctx, dir, r.NetworkTimeout, "push", lease, remote, ":refs/heads/"+branch)
+}
+
 // BranchCommitSummary returns a one-line date + subject summary for branch.
 func (r *Runner) BranchCommitSummary(ctx context.Context, dir, branch string) (string, error) {
 	res, err := r.Run(ctx, dir, r.LocalTimeout, "log", "-1", "--format=%ci %s", branch)
@@ -616,6 +625,16 @@ func (r *Runner) AheadBehind(ctx context.Context, dir, remote, branch string) (i
 	return ahead, behind, nil
 }
 
+// Rebase runs `git rebase <upstream>` locally without fetching.
+func (r *Runner) Rebase(ctx context.Context, dir, upstream string) (Result, error) {
+	return r.Run(ctx, dir, r.LocalTimeout, "rebase", upstream)
+}
+
+// CheckoutBranchAt checks out branch pointing at targetRev (`git checkout -B <branch> <targetRev>`).
+func (r *Runner) CheckoutBranchAt(ctx context.Context, dir, branch, targetRev string) (Result, error) {
+	return r.Run(ctx, dir, r.LocalTimeout, "checkout", "-B", branch, targetRev)
+}
+
 // PullRebase runs `git pull --rebase <remote> <branch>`.
 func (r *Runner) PullRebase(ctx context.Context, dir, remote, branch string) (Result, error) {
 	return r.Run(ctx, dir, r.NetworkTimeout, "pull", "--rebase", remote, branch)
@@ -657,6 +676,62 @@ func (r *Runner) RemoteURL(ctx context.Context, dir, remote string) (string, err
 		return "", err
 	}
 	return strings.TrimSpace(res.Stdout), nil
+}
+
+// RemotePushURLs returns all effective push URLs for remote.
+func (r *Runner) RemotePushURLs(ctx context.Context, dir, remote string) ([]string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "remote", "get-url", "--push", "--all", remote)
+	if err != nil {
+		return nil, err
+	}
+	var urls []string
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		u := strings.TrimSpace(line)
+		if u != "" {
+			urls = append(urls, u)
+		}
+	}
+	return urls, nil
+}
+
+// RemoteDestinationID returns a credential-free SHA-256 identifier for a Git remote URL.
+func RemoteDestinationID(rawURL string) string {
+	sanitized := strings.TrimSpace(rawURL)
+	if strings.Contains(sanitized, "://") {
+		if parsed, err := url.Parse(sanitized); err == nil && parsed.Scheme != "" {
+			parsed.User = nil
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			sanitized = parsed.String()
+		}
+	} else {
+		isWinDrive := len(sanitized) >= 2 && sanitized[1] == ':' && ((sanitized[0] >= 'a' && sanitized[0] <= 'z') || (sanitized[0] >= 'A' && sanitized[0] <= 'Z'))
+		if !isWinDrive {
+			colon := strings.IndexByte(sanitized, ':')
+			at := strings.IndexByte(sanitized, '@')
+			if at != -1 && colon != -1 && at < colon {
+				sanitized = sanitized[at+1:]
+			}
+		}
+	}
+	sanitized = redactURLCredentials(sanitized)
+	sum := sha256.Sum256([]byte(sanitized))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// RemoteBranchExistsAtURL queries a specific remote URL without modifying local refs.
+func (r *Runner) RemoteBranchExistsAtURL(ctx context.Context, dir, remoteURL, branch string) (bool, string, Result, error) {
+	res, err := r.Run(ctx, dir, r.NetworkTimeout, "ls-remote", "--heads", remoteURL, "refs/heads/"+branch)
+	if err != nil {
+		return false, "", res, err
+	}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "refs/heads/"+branch {
+			return true, fields[0], res, nil
+		}
+	}
+	return false, "", res, nil
 }
 
 // IsAncestor reports whether ancestor is an ancestor of descendant.

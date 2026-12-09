@@ -47,7 +47,9 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, h.Ping())
+		resp := h.Ping()
+		resp.SupportsPathTarget = true
+		writeJSON(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, h.Status(r.Context()))

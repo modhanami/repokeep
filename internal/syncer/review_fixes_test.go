@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/modhanami/repokeep/internal/config"
+	"github.com/modhanami/repokeep/internal/gitexec"
 )
 
 func TestReviewFixesSyncer(t *testing.T) {
@@ -279,20 +280,23 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("sync A: %v", err)
 		}
 
-		// Install a slow post-merge hook in cloneB that signals when HEAD has fast-forwarded.
+		// Install a slow post-checkout hook in cloneB that signals when rebase advances HEAD.
 		gitDirB, err := r.GitDir(ctx, cloneB)
 		if err != nil {
 			t.Fatalf("GitDir B: %v", err)
 		}
-		hooksDir := filepath.Join(gitDirB, "hooks")
+		hooksDir := filepath.Join(gitDirB, "test-hooks")
 		if err := os.MkdirAll(hooksDir, 0o755); err != nil {
 			t.Fatalf("mkdir hooks: %v", err)
 		}
-		markerPath := filepath.ToSlash(filepath.Join(gitDirB, "post-merge.started"))
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "config", "core.hooksPath", hooksDir); err != nil {
+			t.Fatalf("set core.hooksPath: %v", err)
+		}
+		markerPath := filepath.ToSlash(filepath.Join(gitDirB, "post-checkout.started"))
 		hookScript := "#!/bin/sh\necho started > \"" + markerPath + "\"\nsleep 2\n"
-		postMergeHook := filepath.Join(hooksDir, "post-merge")
-		if err := os.WriteFile(postMergeHook, []byte(hookScript), 0o755); err != nil {
-			t.Fatalf("write post-merge hook: %v", err)
+		postCheckoutHook := filepath.Join(hooksDir, "post-checkout")
+		if err := os.WriteFile(postCheckoutHook, []byte(hookScript), 0o755); err != nil {
+			t.Fatalf("write post-checkout hook: %v", err)
 		}
 
 		repoB := config.RepoConfig{
@@ -334,7 +338,8 @@ func TestReviewFixesSyncer(t *testing.T) {
 		}
 
 		// Remove native slow hook, then verify next sync runs PostPullHook even though behind==0 now.
-		_ = os.Remove(postMergeHook)
+		_ = os.Remove(postCheckoutHook)
+		_, _ = r.Run(ctx, cloneB, r.LocalTimeout, "config", "--unset", "core.hooksPath")
 		rep2, err := sB.SyncOnce(ctx, repoB, cfg)
 		if err != nil || rep2.State != StateSynced {
 			t.Fatalf("recovery SyncOnce failed: rep=%+v err=%v", rep2, err)
@@ -374,7 +379,8 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GitDir B: %v", err)
 		}
-		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
+			st.PullAttemptID = "attempt-manual-commit"
 			st.PullAttemptFromHead = fromHead
 			st.PullAttemptTargetHead = targetHead
 			st.PullAttemptWantPostPull = true
@@ -451,21 +457,22 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RevParse conflict branch: %v", err)
 		}
-		remoteURL, err := r.RemoteURL(ctx, cloneB, repoB.Remote)
-		if err != nil {
-			t.Fatalf("RemoteURL: %v", err)
+		pushURLs, err := r.RemotePushURLs(ctx, cloneB, repoB.Remote)
+		if err != nil || len(pushURLs) != 1 {
+			t.Fatalf("RemotePushURLs: urls=%v err=%v", pushURLs, err)
 		}
+		pushDestID := gitexec.RemoteDestinationID(pushURLs[0])
 
-		// Verify RemoteBranchExists SHA check refuses deleting a modified remote conflict branch
+		// Verify conditional lease refuses deleting a modified remote conflict branch
 		// while preserving PendingPostPull.
-		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
 			st.PendingPostPull = true
 			st.PendingDeleteConflict = &pendingConflictCleanup{
-				Branch:    rep.ConflictBranch,
-				Remote:    repoB.Remote,
-				RemoteURL: remoteURL,
-				BranchSHA: conflictSHA,
-				PinnedRef: repoB.Branch,
+				Branch:     rep.ConflictBranch,
+				Remote:     repoB.Remote,
+				PushDestID: pushDestID,
+				BranchSHA:  conflictSHA,
+				PinnedRef:  repoB.Branch,
 			}
 		}); err != nil {
 			t.Fatalf("updatePendingState exact: %v", err)
@@ -477,18 +484,18 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatal("expected ResolveKeepLocal to refuse deleting remote conflict branch whose SHA changed")
 		}
 
-		// Restore remote conflict branch to conflictSHA, mark stale RemoteURL/BranchSHA so full
+		// Restore remote conflict branch to conflictSHA, mark stale PushDestID/BranchSHA so full
 		// resolution re-applies local version instead of blind resume, and verify PendingPostPull survives.
 		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "push", "-f", repoB.Remote, "refs/heads/"+rep.ConflictBranch+":refs/heads/"+rep.ConflictBranch); err != nil {
 			t.Fatalf("restore remote conflict branch: %v", err)
 		}
-		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
 			st.PendingDeleteConflict = &pendingConflictCleanup{
-				Branch:    rep.ConflictBranch,
-				Remote:    repoB.Remote,
-				RemoteURL: remoteURL + "-stale",
-				BranchSHA: "0000000000000000000000000000000000000000",
-				PinnedRef: repoB.Branch,
+				Branch:     rep.ConflictBranch,
+				Remote:     repoB.Remote,
+				PushDestID: pushDestID + "-stale",
+				BranchSHA:  "0000000000000000000000000000000000000000",
+				PinnedRef:  repoB.Branch,
 			}
 		}); err != nil {
 			t.Fatalf("updatePendingState stale metadata: %v", err)
@@ -503,7 +510,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if strings.TrimSpace(string(gotDoc)) != "local version" {
 			t.Fatalf("expected full resolution to apply local version, got %q", string(gotDoc))
 		}
-		gotSt, err := loadPendingState(gitDirB)
+		gotSt, err := loadPendingState(ctx, gitDirB)
 		if err != nil {
 			t.Fatalf("loadPendingState: %v", err)
 		}
@@ -513,5 +520,126 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if gotSt.PendingDeleteConflict != nil {
 			t.Fatalf("expected PendingDeleteConflict cleared, got %+v", gotSt.PendingDeleteConflict)
 		}
+	})
+
+	t.Run("Legacy string pending_delete_conflict decodes and keeps PendingPostPull without blind delete", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `{"pending_post_pull":true,"pending_delete_conflict":"sync-conflict/legacy-branch"}`
+		if err := os.WriteFile(filepath.Join(dir, pendingStateFileName), []byte(raw), 0o644); err != nil {
+			t.Fatalf("write legacy state: %v", err)
+		}
+		st, err := loadPendingState(ctx, dir)
+		if err != nil {
+			t.Fatalf("loadPendingState legacy: %v", err)
+		}
+		if !st.PendingPostPull {
+			t.Fatal("expected PendingPostPull=true preserved")
+		}
+		if st.PendingDeleteConflict == nil || st.PendingDeleteConflict.Branch != "sync-conflict/legacy-branch" {
+			t.Fatalf("unexpected decoded legacy cleanup: %+v", st.PendingDeleteConflict)
+		}
+		if st.PendingDeleteConflict.matches(pendingConflictCleanup{
+			Branch:     "sync-conflict/legacy-branch",
+			Remote:     "origin",
+			PushDestID: "sha256:abc",
+			BranchSHA:  "123",
+			PinnedRef:  "main",
+		}) {
+			t.Fatal("legacy string cleanup state must never authorize blind delete")
+		}
+	})
+
+	t.Run("RemoteDestinationID strips credentials and ResolveKeepLocal handles pushurl vs multi-pushurl", func(t *testing.T) {
+		bareDir, cloneA, cloneB, r := setupTwoClones(t)
+		secretURL := "https://alice:super-secret-token@example.com/org/repo.git?token=secret#frag"
+		idWithSecret := gitexec.RemoteDestinationID(secretURL)
+		idPlain := gitexec.RemoteDestinationID("https://example.com/org/repo.git")
+		if strings.Contains(idWithSecret, "super-secret-token") || strings.Contains(idWithSecret, "alice") {
+			t.Fatalf("destination ID leaked credential: %q", idWithSecret)
+		}
+		if idWithSecret != idPlain {
+			t.Fatalf("expected credential-stripped IDs to match: %q vs %q", idWithSecret, idPlain)
+		}
+		if gitexec.RemoteDestinationID("git@github.com:org/repo.git") != gitexec.RemoteDestinationID("github.com:org/repo.git") {
+			t.Fatal("expected SCP-style user@host:path to strip username consistently")
+		}
+
+		// Multi-pushurl remote refuses ambiguous cleanup.
+		secondBare := filepath.Join(t.TempDir(), "second.git")
+		if _, err := r.Run(ctx, "", r.LocalTimeout, "init", "--bare", secondBare); err != nil {
+			t.Fatalf("init second bare: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "remote", "set-url", "--push", "--add", "origin", bareDir); err != nil {
+			t.Fatalf("add pushurl 1: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "remote", "set-url", "--push", "--add", "origin", secondBare); err != nil {
+			t.Fatalf("add pushurl 2: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "branch", "sync-conflict/multi-test"); err != nil {
+			t.Fatalf("create branch: %v", err)
+		}
+		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+		if err := ResolveKeepLocal(ctx, r, repoB, "sync-conflict/multi-test"); err == nil || !strings.Contains(err.Error(), "push URLs") {
+			t.Fatalf("expected ambiguous multi-pushurl error, got %v (cloneA=%s)", err, cloneA)
+		}
+	})
+
+	t.Run("Cancellable state lock respects canceled context and attempt ownership guards concurrent recovery", func(t *testing.T) {
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		_ = cloneA
+		gitDirB, err := r.GitDir(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("GitDir B: %v", err)
+		}
+		headB, err := r.RevParseHead(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("RevParseHead B: %v", err)
+		}
+
+		// Simulate concurrent attempt overwriting before reconcile writes.
+		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
+			st.PullAttemptID = "attempt-2"
+			st.PullAttemptFromHead = headB
+			st.PullAttemptTargetHead = headB
+			st.PullAttemptWantPostPull = true
+		}); err != nil {
+			t.Fatalf("seed attempt-2: %v", err)
+		}
+		var out pendingSyncState
+		if err := New(r).reconcilePullAttempt(ctx, cloneB, gitDirB, &out, "attempt-1", headB, headB, true); err != nil {
+			t.Fatalf("reconcilePullAttempt mismatch ID: %v", err)
+		}
+		st, err := loadPendingState(ctx, gitDirB)
+		if err != nil {
+			t.Fatalf("loadPendingState: %v", err)
+		}
+		if st.PullAttemptID != "attempt-2" {
+			t.Fatalf("expected attempt-2 to remain untouched, got %+v", st)
+		}
+
+		// Canceled context fails promptly when exclusive lock is held.
+		heldDone := make(chan struct{})
+		releaseCh := make(chan struct{})
+		readyCh := make(chan struct{})
+		go func() {
+			defer close(heldDone)
+			_ = withStateLock(ctx, gitDirB, true, func() error {
+				close(readyCh)
+				<-releaseCh
+				return nil
+			})
+		}()
+		<-readyCh
+		cancelCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		if _, err := updatePendingState(cancelCtx, gitDirB, func(s *pendingSyncState) {
+			s.PendingPostPull = true
+		}); err == nil {
+			close(releaseCh)
+			<-heldDone
+			t.Fatal("expected lock acquisition to abort on canceled context")
+		}
+		close(releaseCh)
+		<-heldDone
 	})
 }

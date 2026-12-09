@@ -66,7 +66,7 @@ func MatchesAnyIgnoreGlob(relPath string, globs []string) bool {
 // translateGitBracketNegation converts Git glob character-class negation '[!...]'
 // into Go path.Match negation '[^...]' only at character-class opening.
 func translateGitBracketNegation(seg string) string {
-	if !strings.Contains(seg, "[!") {
+	if !strings.ContainsRune(seg, '[') {
 		return seg
 	}
 	var b strings.Builder
