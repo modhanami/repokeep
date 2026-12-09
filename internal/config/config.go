@@ -120,10 +120,10 @@ func DefaultPath() (string, error) {
 // ResolvePath resolves the active config path from an explicit flag override,
 // the REPOKEEP_CONFIG environment variable, or DefaultPath().
 func ResolvePath(override string) (string, error) {
-	if p := strings.TrimSpace(override); p != "" {
-		return filepath.Abs(p)
+	if strings.TrimSpace(override) != "" {
+		return filepath.Abs(override)
 	}
-	if env := strings.TrimSpace(os.Getenv("REPOKEEP_CONFIG")); env != "" {
+	if env := os.Getenv("REPOKEEP_CONFIG"); strings.TrimSpace(env) != "" {
 		return filepath.Abs(env)
 	}
 	return DefaultPath()
@@ -189,11 +189,9 @@ func Validate(c *Config) error {
 		return err
 	}
 
-	seenNames := make(map[string]int)
 	for i := range c.Repos {
 		r := &c.Repos[i]
-		r.Path = strings.TrimSpace(r.Path)
-		if r.Path == "" {
+		if strings.TrimSpace(r.Path) == "" {
 			return fmt.Errorf("repos[%d].path must not be empty", i)
 		}
 		if strings.TrimSpace(r.Branch) == "" {
@@ -204,11 +202,11 @@ func Validate(c *Config) error {
 		}
 		r.Name = strings.TrimSpace(r.Name)
 		if r.Name != "" {
-			key := strings.ToLower(r.Name)
-			if prev, exists := seenNames[key]; exists {
-				return fmt.Errorf("repos[%d].name %q duplicates repos[%d].name", i, r.Name, prev)
+			for prev := 0; prev < i; prev++ {
+				if c.Repos[prev].Name != "" && strings.EqualFold(c.Repos[prev].Name, r.Name) {
+					return fmt.Errorf("repos[%d].name %q duplicates repos[%d].name", i, r.Name, prev)
+				}
 			}
-			seenNames[key] = i
 		}
 		if strings.TrimSpace(r.OversizedPolicy) != "" {
 			r.OversizedPolicy = strings.ToLower(strings.TrimSpace(r.OversizedPolicy))
@@ -264,6 +262,25 @@ func validateTunables(debounce, maxWait, minPush, pull, lfsThreshold, maxFile in
 // Load reads and validates a config.toml file. If the file does not exist,
 // Load returns DefaultConfig with no error.
 func Load(path string) (Config, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultConfig(), nil
+		}
+		return Config{}, fmt.Errorf("stat config %s: %w", path, err)
+	}
+	var cfg Config
+	err := withConfigLock(path, false, func() error {
+		var loadErr error
+		cfg, loadErr = loadUnlocked(path)
+		return loadErr
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func loadUnlocked(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -275,28 +292,88 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	absCfgPath, err := filepath.Abs(path)
+	if err == nil {
+		cfgDir := filepath.Dir(absCfgPath)
+		for i := range cfg.Repos {
+			if strings.TrimSpace(cfg.Repos[i].Path) != "" && !filepath.IsAbs(cfg.Repos[i].Path) {
+				cfg.Repos[i].Path = filepath.Clean(filepath.Join(cfgDir, cfg.Repos[i].Path))
+			}
+		}
+	}
 	if err := Validate(&cfg); err != nil {
 		return Config{}, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	return cfg, nil
 }
 
-// Save validates and writes Config to path atomically.
+// Save validates and writes Config to path atomically under an exclusive lock.
 func Save(path string, cfg Config) error {
+	return withConfigLock(path, true, func() error {
+		return saveUnlocked(path, cfg)
+	})
+}
+
+// Update executes a serialized load-modify-save transaction on path across processes.
+func Update(path string, fn func(*Config) error) (Config, error) {
+	var saved Config
+	err := withConfigLock(path, true, func() error {
+		cfg, err := loadUnlocked(path)
+		if err != nil {
+			return err
+		}
+		if err := fn(&cfg); err != nil {
+			return err
+		}
+		if err := saveUnlocked(path, cfg); err != nil {
+			return err
+		}
+		saved = cfg
+		return nil
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	return saved, nil
+}
+
+func saveUnlocked(path string, cfg Config) error {
 	if err := Validate(&cfg); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 	out := MarshalTOML(cfg)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return fmt.Errorf("write temp config: %w", err)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace config file: %w", err)
+	tmpName := f.Name()
+	cleanupTmp := func(origErr error) error {
+		if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(origErr, fmt.Errorf("cleanup temp config %s: %w", tmpName, rmErr))
+		}
+		return origErr
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return cleanupTmp(fmt.Errorf("chmod temp config: %w", err))
+	}
+	if _, err := f.Write(out); err != nil {
+		_ = f.Close()
+		return cleanupTmp(fmt.Errorf("write temp config: %w", err))
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return cleanupTmp(fmt.Errorf("sync temp config: %w", err))
+	}
+	if err := f.Close(); err != nil {
+		return cleanupTmp(fmt.Errorf("close temp config: %w", err))
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return cleanupTmp(fmt.Errorf("replace config file: %w", err))
 	}
 	return nil
 }
@@ -361,8 +438,8 @@ func (c *Config) FindRepo(target string) (int, *RepoConfig, error) {
 		}
 	}
 
-	// 2. Normalized path match.
-	if abs, err := normalizePath(t); err == nil {
+	// 2. Normalized path match (preserve untrimmed target for paths with trailing spaces).
+	if abs, err := normalizePath(target); err == nil {
 		for i := range c.Repos {
 			if samePath(c.Repos[i].Path, abs) {
 				return i, &c.Repos[i], nil

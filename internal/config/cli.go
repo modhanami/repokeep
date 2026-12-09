@@ -101,12 +101,10 @@ func GetValueWithSource(cfg Config, repoTarget, key string) (any, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	local, hasLocal, _ := LoadRepoLocal(repo.Path)
-	var localPtr *RepoLocalConfig
-	if hasLocal {
-		localPtr = &local
+	eff, autoLFS, local, hasLocal, err := cfg.resolveEffectiveWithLocal(*repo)
+	if err != nil {
+		return nil, "", err
 	}
-	eff, autoLFS := cfg.EffectiveForWithLocal(*repo, localPtr)
 
 	pickSrc := func(repoSet, localSet bool) string {
 		if repoSet {
@@ -176,8 +174,17 @@ func SetValues(cfg *Config, repoTarget string, pairs [][2]string) error {
 	}
 	copyCfg := cloneConfig(*cfg)
 
+	repoIdx := -1
+	if strings.TrimSpace(repoTarget) != "" {
+		idx, _, err := copyCfg.FindRepo(repoTarget)
+		if err != nil {
+			return err
+		}
+		repoIdx = idx
+	}
+
 	for _, pair := range pairs {
-		if err := applyValue(&copyCfg, repoTarget, pair[0], pair[1]); err != nil {
+		if err := applyValue(&copyCfg, repoIdx, pair[0], pair[1]); err != nil {
 			return err
 		}
 	}
@@ -185,15 +192,18 @@ func SetValues(cfg *Config, repoTarget string, pairs [][2]string) error {
 	if err := Validate(&copyCfg); err != nil {
 		return err
 	}
+	if err := validateAffectedEffective(&copyCfg, repoIdx); err != nil {
+		return err
+	}
 	*cfg = copyCfg
 	return nil
 }
 
-func applyValue(copyCfg *Config, repoTarget, key, rawVal string) error {
+func applyValue(copyCfg *Config, repoIdx int, key, rawVal string) error {
 	k := strings.ToLower(strings.TrimSpace(key))
 	val := strings.TrimSpace(rawVal)
 
-	if strings.TrimSpace(repoTarget) == "" {
+	if repoIdx < 0 {
 		switch k {
 		case "debounce_sec":
 			v, err := strconv.Atoi(val)
@@ -238,7 +248,11 @@ func applyValue(copyCfg *Config, repoTarget, key, rawVal string) error {
 		case "commit_message_template":
 			copyCfg.CommitMessageTemplate = val
 		case "lfs_extensions":
-			copyCfg.LFSExtensions = splitCSVList(val)
+			exts, err := normalizeLFSExtensionList(splitCSVList(val))
+			if err != nil {
+				return err
+			}
+			copyCfg.LFSExtensions = exts
 		case "ignore_globs":
 			copyCfg.IgnoreGlobs = splitCSVList(val)
 		default:
@@ -247,10 +261,7 @@ func applyValue(copyCfg *Config, repoTarget, key, rawVal string) error {
 		return nil
 	}
 
-	_, repo, err := copyCfg.FindRepo(repoTarget)
-	if err != nil {
-		return err
-	}
+	repo := &copyCfg.Repos[repoIdx]
 	switch k {
 	case "name":
 		repo.Name = val
@@ -341,12 +352,22 @@ func ListAdd(cfg *Config, repoTarget, key, item string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if k == "lfs_extensions" && !strings.HasPrefix(item, ".") {
-		item = "." + strings.ToLower(item)
-	}
-	for _, existing := range *listPtr {
-		if strings.EqualFold(existing, item) {
-			return false, nil
+	if k == "lfs_extensions" {
+		norm, err := normalizeLFSExtension(item)
+		if err != nil {
+			return false, err
+		}
+		item = norm
+		for _, existing := range *listPtr {
+			if normExisting, err := normalizeLFSExtension(existing); err == nil && normExisting == item {
+				return false, nil
+			}
+		}
+	} else {
+		for _, existing := range *listPtr {
+			if existing == item {
+				return false, nil
+			}
 		}
 	}
 	*listPtr = append(*listPtr, item)
@@ -364,11 +385,22 @@ func ListRemove(cfg *Config, repoTarget, key, item string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if k == "lfs_extensions" && !strings.HasPrefix(item, ".") {
-		item = "." + strings.ToLower(item)
+	if k == "lfs_extensions" {
+		norm, err := normalizeLFSExtension(item)
+		if err != nil {
+			return false, err
+		}
+		item = norm
+		for i, existing := range *listPtr {
+			if normExisting, err := normalizeLFSExtension(existing); err == nil && normExisting == item {
+				*listPtr = append((*listPtr)[:i], (*listPtr)[i+1:]...)
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 	for i, existing := range *listPtr {
-		if strings.EqualFold(existing, item) {
+		if existing == item {
 			*listPtr = append((*listPtr)[:i], (*listPtr)[i+1:]...)
 			return true, nil
 		}
@@ -381,6 +413,7 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 	copyCfg := cloneConfig(*cfg)
 	k := strings.ToLower(strings.TrimSpace(key))
 	def := DefaultConfig()
+	repoIdx := -1
 
 	if strings.TrimSpace(repoTarget) == "" {
 		if k == "" {
@@ -415,10 +448,11 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 			}
 		}
 	} else {
-		_, repo, err := copyCfg.FindRepo(repoTarget)
+		idx, repo, err := copyCfg.FindRepo(repoTarget)
 		if err != nil {
 			return err
 		}
+		repoIdx = idx
 		if k == "" {
 			repo.DebounceSec = nil
 			repo.MaxWaitSec = nil
@@ -472,8 +506,58 @@ func ResetValue(cfg *Config, repoTarget, key string) error {
 	if err := Validate(&copyCfg); err != nil {
 		return err
 	}
+	if err := validateAffectedEffective(&copyCfg, repoIdx); err != nil {
+		return err
+	}
 	*cfg = copyCfg
 	return nil
+}
+
+func validateAffectedEffective(c *Config, repoIdx int) error {
+	if repoIdx >= 0 {
+		r := c.Repos[repoIdx]
+		if _, _, _, err := c.ResolveEffective(r); err != nil {
+			return fmt.Errorf("repos[%d] (%s): %w", repoIdx, r.DisplayName(), err)
+		}
+		return nil
+	}
+	for i, r := range c.Repos {
+		if _, _, _, err := c.ResolveEffective(r); err != nil {
+			return fmt.Errorf("repos[%d] (%s): %w", i, r.DisplayName(), err)
+		}
+	}
+	return nil
+}
+
+func normalizeLFSExtension(raw string) (string, error) {
+	ext := strings.ToLower(strings.TrimSpace(raw))
+	if ext == "" || ext == "." {
+		return "", fmt.Errorf("invalid lfs extension %q", raw)
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	if ext == "." {
+		return "", fmt.Errorf("invalid lfs extension %q", raw)
+	}
+	return ext, nil
+}
+
+func normalizeLFSExtensionList(items []string) ([]string, error) {
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		ext, err := normalizeLFSExtension(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[ext]; ok {
+			continue
+		}
+		seen[ext] = struct{}{}
+		out = append(out, ext)
+	}
+	return out, nil
 }
 
 func resolveListKey(cfg *Config, repoTarget, key string) (*[]string, error) {
@@ -514,11 +598,20 @@ func splitCSVList(raw string) []string {
 	return out
 }
 
+func cloneStringSlice(s []string) []string {
+	if s == nil {
+		return nil
+	}
+	out := make([]string, len(s))
+	copy(out, s)
+	return out
+}
+
 func cloneConfig(c Config) Config {
 	out := c
-	out.LFSExtensions = append([]string(nil), c.LFSExtensions...)
-	out.IgnoreGlobs = append([]string(nil), c.IgnoreGlobs...)
-	if len(c.Repos) > 0 {
+	out.LFSExtensions = cloneStringSlice(c.LFSExtensions)
+	out.IgnoreGlobs = cloneStringSlice(c.IgnoreGlobs)
+	if c.Repos != nil {
 		out.Repos = make([]RepoConfig, len(c.Repos))
 		for i, r := range c.Repos {
 			rCopy := r
@@ -550,7 +643,7 @@ func cloneConfig(c Config) Config {
 				v := *r.AutoLFS
 				rCopy.AutoLFS = &v
 			}
-			rCopy.ExtraIgnoreGlobs = append([]string(nil), r.ExtraIgnoreGlobs...)
+			rCopy.ExtraIgnoreGlobs = cloneStringSlice(r.ExtraIgnoreGlobs)
 			out.Repos[i] = rCopy
 		}
 	}

@@ -49,3 +49,63 @@ func TestLoggerRotationAndSubscribe(t *testing.T) {
 		t.Fatalf("ReadTail failed: lines=%v err=%v", tail, err)
 	}
 }
+
+func TestLoggerCloseLatchAndAtomicRecentSubscribe(t *testing.T) {
+	l, err := New("", nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l.Info("r1", "first")
+	recent, ch, unsub := l.RecentAndSubscribe(10)
+	if len(recent) != 1 || recent[0].Message != "first" {
+		t.Fatalf("unexpected recent: %+v", recent)
+	}
+	l.Info("r1", "second")
+	select {
+	case e := <-ch:
+		if e.Message != "second" {
+			t.Fatalf("expected second, got %+v", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live entry")
+	}
+	unsub()
+	unsub() // double unsub must be safe
+
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	l.Info("r1", "after-close")
+	if got := len(l.Recent(10)); got != 2 {
+		t.Fatalf("expected Log after Close to be ignored, got %d entries", got)
+	}
+	closedCh, closedUnsub := l.Subscribe()
+	defer closedUnsub()
+	select {
+	case _, ok := <-closedCh:
+		if ok {
+			t.Fatal("expected already-closed channel from Subscribe after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Subscribe after Close returned open channel")
+	}
+}
+
+func TestReadTailLongLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "long.log")
+	longLine := strings.Repeat("x", 1200*1024)
+	content := "first\n" + longLine + "\nlast\n"
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	lines, err := ReadTail(p, 2)
+	if err != nil {
+		t.Fatalf("ReadTail long line: %v", err)
+	}
+	if len(lines) != 2 || len(lines[0]) != len(longLine) || lines[1] != "last" {
+		t.Fatalf("unexpected ReadTail output: count=%d len0=%d line1=%q", len(lines), len(lines[0]), lines[1])
+	}
+}

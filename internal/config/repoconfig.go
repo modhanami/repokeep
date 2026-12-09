@@ -151,15 +151,24 @@ func (c Config) EffectiveForWithLocal(repo RepoConfig, local *RepoLocalConfig) (
 // ResolveEffective loads any repo-local .repokeep.toml, merges overrides in precedence order,
 // and validates the effective safety floors.
 func (c Config) ResolveEffective(repo RepoConfig) (Config, bool, bool, error) {
+	eff, autoLFS, _, hasLocal, err := c.resolveEffectiveWithLocal(repo)
+	return eff, autoLFS, hasLocal, err
+}
+
+func (c Config) resolveEffectiveWithLocal(repo RepoConfig) (Config, bool, RepoLocalConfig, bool, error) {
 	local, hasLocal, err := LoadRepoLocal(repo.Path)
 	if err != nil {
-		return Config{}, true, hasLocal, err
+		return Config{}, true, RepoLocalConfig{}, hasLocal, err
 	}
 	var localPtr *RepoLocalConfig
 	if hasLocal {
 		localPtr = &local
 	}
 	eff, autoLFS := c.EffectiveForWithLocal(repo, localPtr)
+	prefix := ""
+	if hasLocal {
+		prefix = RepoConfigFileName + ": "
+	}
 	if err := validateTunables(
 		eff.DebounceSec,
 		eff.MaxWaitSec,
@@ -170,9 +179,9 @@ func (c Config) ResolveEffective(repo RepoConfig) (Config, bool, bool, error) {
 		eff.OversizedPolicy,
 		eff.SyncMode,
 		eff.CommitMessageTemplate,
-		RepoConfigFileName+": ",
+		prefix,
 	); err != nil {
-		return Config{}, autoLFS, hasLocal, err
+		return Config{}, autoLFS, local, hasLocal, err
 	}
-	return eff, autoLFS, hasLocal, nil
+	return eff, autoLFS, local, hasLocal, nil
 }

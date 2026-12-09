@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 const (
 	defaultMaxBytes = 5 * 1024 * 1024 // 5 MB
 	defaultRingSize = 500
+	retryBackoff    = 5 * time.Second
 )
 
 // Entry represents a single structured log record.
@@ -53,16 +55,22 @@ func DefaultLogPath() (string, error) {
 // and fans out live entries to subscribers (for `repokeep logs -f`).
 type Logger struct {
 	mu       sync.Mutex
+	mirrorMu sync.Mutex
 	path     string
 	maxBytes int64
 	mirror   io.Writer
 	file     *os.File
 	size     int64
+	closed   bool
 
-	ring     []Entry
-	ringCap  int
-	subs     map[int]chan Entry
-	nextSub  int
+	lastErr         error
+	nextOpenRetry   time.Time
+	nextRotateRetry time.Time
+
+	ring    []Entry
+	ringCap int
+	subs    map[int]chan Entry
+	nextSub int
 }
 
 // New opens or creates a rotating Logger at path. If path is empty, logging is in-memory/mirror only.
@@ -87,10 +95,21 @@ func (l *Logger) Path() string {
 	return l.path
 }
 
+// LastErr returns the most recent disk or mirror logging error, if any.
+func (l *Logger) LastErr() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastErr
+}
+
 // Close closes the underlying log file and all active subscriber channels.
 func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
 	for id, ch := range l.subs {
 		close(ch)
 		delete(l.subs, id)
@@ -106,8 +125,9 @@ func (l *Logger) Close() error {
 // Log records an entry at the given level ("info", "warn", "error").
 func (l *Logger) Log(level, repo, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
+	now := time.Now()
 	entry := Entry{
-		Time:    time.Now(),
+		Time:    now,
 		Level:   strings.ToLower(strings.TrimSpace(level)),
 		Repo:    repo,
 		Message: msg,
@@ -118,6 +138,10 @@ func (l *Logger) Log(level, repo, format string, args ...any) {
 	line := entry.Format() + "\n"
 
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
 	if len(l.ring) >= l.ringCap {
 		copy(l.ring, l.ring[1:])
 		l.ring[len(l.ring)-1] = entry
@@ -125,19 +149,31 @@ func (l *Logger) Log(level, repo, format string, args ...any) {
 		l.ring = append(l.ring, entry)
 	}
 
-	if l.file != nil {
-		if l.size+int64(len(line)) > l.maxBytes && l.maxBytes > 0 {
-			_ = l.rotateLocked()
+	if strings.TrimSpace(l.path) != "" {
+		if l.file == nil && !now.Before(l.nextOpenRetry) {
+			if err := l.openFileLocked(); err != nil {
+				l.lastErr = err
+				l.nextOpenRetry = now.Add(retryBackoff)
+			}
+		}
+		if l.file != nil && l.maxBytes > 0 && l.size+int64(len(line)) > l.maxBytes && !now.Before(l.nextRotateRetry) {
+			if err := l.rotateLocked(now); err != nil {
+				l.lastErr = err
+			}
 		}
 		if l.file != nil {
-			n, _ := l.file.WriteString(line)
+			n, err := l.file.WriteString(line)
 			l.size += int64(n)
+			if err != nil {
+				l.lastErr = fmt.Errorf("write log %s: %w", l.path, err)
+				_ = l.file.Close()
+				l.file = nil
+				l.nextOpenRetry = now.Add(retryBackoff)
+			}
 		}
 	}
-	if l.mirror != nil {
-		_, _ = io.WriteString(l.mirror, line)
-	}
 
+	mirror := l.mirror
 	for _, ch := range l.subs {
 		select {
 		case ch <- entry:
@@ -145,6 +181,17 @@ func (l *Logger) Log(level, repo, format string, args ...any) {
 		}
 	}
 	l.mu.Unlock()
+
+	if mirror != nil {
+		l.mirrorMu.Lock()
+		_, err := io.WriteString(mirror, line)
+		l.mirrorMu.Unlock()
+		if err != nil {
+			l.mu.Lock()
+			l.lastErr = fmt.Errorf("write log mirror: %w", err)
+			l.mu.Unlock()
+		}
+	}
 }
 
 // Info logs an informational entry.
@@ -166,6 +213,10 @@ func (l *Logger) Error(repo, format string, args ...any) {
 func (l *Logger) Recent(n int) []Entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.recentLocked(n)
+}
+
+func (l *Logger) recentLocked(n int) []Entry {
 	if n <= 0 || n >= len(l.ring) {
 		out := make([]Entry, len(l.ring))
 		copy(out, l.ring)
@@ -181,6 +232,25 @@ func (l *Logger) Recent(n int) []Entry {
 func (l *Logger) Subscribe() (<-chan Entry, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.subscribeLocked()
+}
+
+// RecentAndSubscribe atomically snapshots up to n recent entries and registers a live
+// subscriber under the same lock so no entries are duplicated or missed.
+func (l *Logger) RecentAndSubscribe(n int) ([]Entry, <-chan Entry, func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	recent := l.recentLocked(n)
+	ch, unsub := l.subscribeLocked()
+	return recent, ch, unsub
+}
+
+func (l *Logger) subscribeLocked() (<-chan Entry, func()) {
+	if l.closed {
+		ch := make(chan Entry)
+		close(ch)
+		return ch, func() {}
+	}
 	id := l.nextSub
 	l.nextSub++
 	ch := make(chan Entry, 64)
@@ -214,25 +284,43 @@ func (l *Logger) openFileLocked() error {
 	return nil
 }
 
-func (l *Logger) rotateLocked() error {
-	// Close before renaming so Windows permits file replacement cleanly.
-	if l.file != nil {
-		_ = l.file.Close()
-		l.file = nil
-	}
+func (l *Logger) rotateLocked(now time.Time) error {
 	rot2 := l.path + ".2"
 	rot1 := l.path + ".1"
-	_ = os.Remove(rot2)
-	if _, err := os.Stat(rot1); err == nil {
-		_ = os.Rename(rot1, rot2)
+	if err := os.Remove(rot2); err != nil && !errors.Is(err, os.ErrNotExist) {
+		l.nextRotateRetry = now.Add(retryBackoff)
+		return fmt.Errorf("remove old log %s: %w", rot2, err)
 	}
-	if _, err := os.Stat(l.path); err == nil {
-		_ = os.Rename(l.path, rot1)
+	if err := os.Rename(rot1, rot2); err != nil && !errors.Is(err, os.ErrNotExist) {
+		l.nextRotateRetry = now.Add(retryBackoff)
+		return fmt.Errorf("rotate %s to %s: %w", rot1, rot2, err)
 	}
-	return l.openFileLocked()
+	// Close before renaming active file so Windows permits file replacement cleanly.
+	if l.file != nil {
+		if err := l.file.Close(); err != nil {
+			l.file = nil
+			l.nextOpenRetry = now.Add(retryBackoff)
+			return fmt.Errorf("close log before rotate: %w", err)
+		}
+		l.file = nil
+	}
+	if err := os.Rename(l.path, rot1); err != nil && !errors.Is(err, os.ErrNotExist) {
+		l.nextRotateRetry = now.Add(retryBackoff)
+		if openErr := l.openFileLocked(); openErr != nil {
+			l.nextOpenRetry = now.Add(retryBackoff)
+			return errors.Join(fmt.Errorf("rotate %s to %s: %w", l.path, rot1, err), openErr)
+		}
+		return fmt.Errorf("rotate %s to %s: %w", l.path, rot1, err)
+	}
+	if err := l.openFileLocked(); err != nil {
+		l.nextOpenRetry = now.Add(retryBackoff)
+		return err
+	}
+	return nil
 }
 
 // ReadTail reads the last n lines from a log file on disk (for offline `repokeep logs`).
+// If n <= 0, all lines are returned. Uses bufio.Reader so arbitrarily long lines are supported.
 func ReadTail(path string, n int) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -240,17 +328,54 @@ func ReadTail(path string, n int) ([]string, error) {
 	}
 	defer f.Close()
 
-	var lines []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
+	reader := bufio.NewReaderSize(f, 32*1024)
+	if n <= 0 {
+		var lines []string
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return nil, readErr
+			}
+			if line != "" {
+				line = strings.TrimSuffix(line, "\n")
+				line = strings.TrimSuffix(line, "\r")
+				lines = append(lines, line)
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+		}
+		return lines, nil
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
+
+	ring := make([]string, n)
+	count := 0
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		if line != "" {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			ring[count%n] = line
+			count++
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
+	if count == 0 {
+		return nil, nil
 	}
-	return lines, nil
+	if count <= n {
+		out := make([]string, count)
+		copy(out, ring[:count])
+		return out, nil
+	}
+	start := count % n
+	out := make([]string, n)
+	copied := copy(out, ring[start:])
+	copy(out[copied:], ring[:start])
+	return out, nil
 }

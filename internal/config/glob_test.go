@@ -1,0 +1,30 @@
+package config
+
+import "testing"
+
+func TestMatchIgnoreGlob(t *testing.T) {
+	cases := []struct {
+		rel     string
+		pattern string
+		want    bool
+	}{
+		{"root.tmp", "*.tmp", true},
+		{"sub/a.tmp", "*.tmp", true},
+		{"sub/a.txt", "*.tmp", false},
+		{"nested/debug.dat", "nested/*.dat", true},
+		{"debug.dat", "nested/*.dat", false},
+		{"nested/deep/debug.dat", "nested/*.dat", false},
+		{"nested/deep/debug.dat", "nested/**/*.dat", true},
+		{"nested/debug.dat", "nested/**/*.dat", true},
+		{"a/b/c/file.log", "**/file.log", true},
+		{"file.log", "**/file.log", true},
+		{"nested/debug.dat", `nested\*.dat`, true},
+		{"nested/debug.dat", "./nested/*.dat", true},
+		{"nested/debug.dat", "", false},
+	}
+	for _, tc := range cases {
+		if got := MatchIgnoreGlob(tc.rel, tc.pattern); got != tc.want {
+			t.Errorf("MatchIgnoreGlob(%q, %q) = %v, want %v", tc.rel, tc.pattern, got, tc.want)
+		}
+	}
+}

@@ -76,15 +76,15 @@ func RenderCommitMessage(tpl string, data CommitTemplateData) string {
 	if s == "" {
 		s = DefaultCommitMessageTemplate
 	}
-	host := strings.TrimSpace(data.Host)
+	host := sanitizeSingleLine(strings.TrimSpace(data.Host))
 	if host == "" {
 		host = "local"
 	}
-	repo := strings.TrimSpace(data.Repo)
+	repo := sanitizeSingleLine(strings.TrimSpace(data.Repo))
 	if repo == "" {
 		repo = "repo"
 	}
-	branch := strings.TrimSpace(data.Branch)
+	branch := sanitizeSingleLine(strings.TrimSpace(data.Branch))
 	if branch == "" {
 		branch = "main"
 	}
@@ -139,11 +139,34 @@ func RenderCommitMessage(tpl string, data CommitTemplateData) string {
 		rest = rest[end+2:]
 	}
 
-	rendered := strings.TrimSpace(out.String())
+	rendered := strings.TrimSpace(sanitizeSingleLine(out.String()))
 	if rendered == "" {
-		return fmt.Sprintf("sync(%s): %s", host, summary)
+		return strings.TrimSpace(sanitizeSingleLine(fmt.Sprintf("sync(%s): %s", host, summary)))
 	}
 	return rendered
+}
+
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return s
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	lastValid := 0
+	for idx := range s {
+		if idx > maxBytes {
+			break
+		}
+		lastValid = idx
+	}
+	return s[:lastValid]
 }
 
 const (
@@ -205,7 +228,7 @@ func buildCompactFilePreview(files []string) string {
 }
 
 func compactPathLabel(raw string) string {
-	p := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "./")
+	p := sanitizeSingleLine(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "./"))
 	if len(p) <= maxPreviewItemLen {
 		return p
 	}
@@ -216,13 +239,13 @@ func compactPathLabel(raw string) string {
 	if len(base) <= maxPreviewItemLen {
 		return base
 	}
-	return base[:maxPreviewItemLen-3] + "..."
+	return truncateUTF8Bytes(base, maxPreviewItemLen-3) + "..."
 }
 
 func commonTopDir(files []string) string {
 	top := ""
 	for _, raw := range files {
-		p := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "./")
+		p := sanitizeSingleLine(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "./"))
 		slash := strings.IndexByte(p, '/')
 		if slash <= 0 {
 			return ""

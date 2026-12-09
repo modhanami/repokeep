@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -109,8 +110,12 @@ func TestRenderCommitMessage(t *testing.T) {
 }
 
 func TestConfigNewKeysRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	repoPath := filepath.Join(tmp, "notes")
+
 	cfg := DefaultConfig()
-	if err := cfg.AddRepo(RepoConfig{Name: "notes", Path: "/tmp/notes", Branch: "main", Remote: "origin"}); err != nil {
+	if err := cfg.AddRepo(RepoConfig{Name: "notes", Path: repoPath, Branch: "main", Remote: "origin"}); err != nil {
 		t.Fatalf("AddRepo: %v", err)
 	}
 
@@ -134,15 +139,32 @@ func TestConfigNewKeysRoundTrip(t *testing.T) {
 		t.Fatalf("expected invalid sync_mode error, got: %v", err)
 	}
 
-	val, isSet, err := GetValue(cfg, "notes", "sync_mode")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if reloaded.SyncMode != SyncModePushOnly {
+		t.Fatalf("reloaded global sync_mode = %q, want %q", reloaded.SyncMode, SyncModePushOnly)
+	}
+	if reloaded.CommitMessageTemplate != "chore({{repo}}): {{summary}} [skip ci]" {
+		t.Fatalf("reloaded global template = %q", reloaded.CommitMessageTemplate)
+	}
+	if len(reloaded.Repos) != 1 || reloaded.Repos[0].PreCommitHook != "echo pre" || reloaded.Repos[0].PostPullHook != "echo post" {
+		t.Fatalf("reloaded repo hooks mismatch: %+v", reloaded.Repos)
+	}
+
+	val, isSet, err := GetValue(reloaded, "notes", "sync_mode")
 	if err != nil || !isSet || val != SyncModePullOnly {
 		t.Fatalf("expected repo sync_mode=pull_only, got val=%v isSet=%v err=%v", val, isSet, err)
 	}
 
-	if err := ResetValue(&cfg, "notes", "sync_mode"); err != nil {
+	if err := ResetValue(&reloaded, "notes", "sync_mode"); err != nil {
 		t.Fatalf("reset repo sync_mode: %v", err)
 	}
-	val, isSet, err = GetValue(cfg, "notes", "sync_mode")
+	val, isSet, err = GetValue(reloaded, "notes", "sync_mode")
 	if err != nil || isSet || val != SyncModePushOnly {
 		t.Fatalf("expected inherited sync_mode=push_only, got val=%v isSet=%v err=%v", val, isSet, err)
 	}
