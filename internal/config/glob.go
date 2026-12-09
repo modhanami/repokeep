@@ -24,7 +24,7 @@ func NormalizeIgnoreGlob(pattern string) string {
 // MatchIgnoreGlob checks whether a repository-relative path matches an ignore glob.
 // Patterns without '/' match against the path basename (at any depth).
 // Patterns with '/' match against the full slash-separated repo-relative path,
-// supporting '**' multi-segment wildcards as well as standard path.Match syntax.
+// supporting '**' multi-segment wildcards as well as Git glob syntax (including [!...] negation).
 func MatchIgnoreGlob(relPath, pattern string) bool {
 	g := NormalizeIgnoreGlob(pattern)
 	if g == "" {
@@ -40,11 +40,17 @@ func MatchIgnoreGlob(relPath, pattern string) bool {
 	}
 
 	if !strings.Contains(g, "/") {
-		ok, err := path.Match(g, path.Base(rel))
+		ok, err := path.Match(translateGitBracketNegation(g), path.Base(rel))
 		return err == nil && ok
 	}
 
-	return matchPathSegments(strings.Split(g, "/"), strings.Split(rel, "/"))
+	patSegs := strings.Split(g, "/")
+	for i := range patSegs {
+		if patSegs[i] != "**" {
+			patSegs[i] = translateGitBracketNegation(patSegs[i])
+		}
+	}
+	return matchPathSegments(patSegs, strings.Split(rel, "/"))
 }
 
 // MatchesAnyIgnoreGlob returns true if relPath matches any pattern in globs.
@@ -57,32 +63,73 @@ func MatchesAnyIgnoreGlob(relPath string, globs []string) bool {
 	return false
 }
 
-func matchPathSegments(patSegs, pathSegs []string) bool {
-	if len(patSegs) == 0 {
-		return len(pathSegs) == 0
+// translateGitBracketNegation converts Git glob character-class negation '[!...]'
+// into Go path.Match negation '[^...]'.
+func translateGitBracketNegation(seg string) string {
+	if !strings.Contains(seg, "[!") {
+		return seg
 	}
-	if patSegs[0] == "**" {
-		// Collapse consecutive "**".
-		for len(patSegs) > 1 && patSegs[1] == "**" {
-			patSegs = patSegs[1:]
+	var b strings.Builder
+	b.Grow(len(seg))
+	for i := 0; i < len(seg); i++ {
+		if seg[i] == '\\' && i+1 < len(seg) {
+			b.WriteByte(seg[i])
+			b.WriteByte(seg[i+1])
+			i++
+			continue
 		}
-		if len(patSegs) == 1 {
-			return true
+		if seg[i] == '[' && i+1 < len(seg) && seg[i+1] == '!' {
+			b.WriteString("[^")
+			i++
+			continue
 		}
-		// Match zero or more segments.
-		for i := 0; i <= len(pathSegs); i++ {
-			if matchPathSegments(patSegs[1:], pathSegs[i:]) {
-				return true
+		b.WriteByte(seg[i])
+	}
+	return b.String()
+}
+
+func matchPathSegments(patSegs, pathSegs []string) bool {
+	pLen := len(patSegs)
+	sLen := len(pathSegs)
+	memo := make([]int8, (pLen+1)*(sLen+1))
+
+	var rec func(pi, si int) bool
+	rec = func(pi, si int) bool {
+		idx := pi*(sLen+1) + si
+		if v := memo[idx]; v != 0 {
+			return v == 1
+		}
+		var res bool
+		switch {
+		case pi == pLen:
+			res = si == sLen
+		case patSegs[pi] == "**":
+			next := pi + 1
+			for next < pLen && patSegs[next] == "**" {
+				next++
+			}
+			if next == pLen {
+				res = true
+			} else {
+				for i := si; i <= sLen; i++ {
+					if rec(next, i) {
+						res = true
+						break
+					}
+				}
+			}
+		case si < sLen:
+			ok, err := path.Match(patSegs[pi], pathSegs[si])
+			if err == nil && ok {
+				res = rec(pi+1, si+1)
 			}
 		}
-		return false
+		if res {
+			memo[idx] = 1
+		} else {
+			memo[idx] = -1
+		}
+		return res
 	}
-	if len(pathSegs) == 0 {
-		return false
-	}
-	ok, err := path.Match(patSegs[0], pathSegs[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchPathSegments(patSegs[1:], pathSegs[1:])
+	return rec(0, 0)
 }

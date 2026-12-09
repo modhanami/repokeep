@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -160,5 +161,65 @@ func TestRepoHelpersAndCheckIgnore(t *testing.T) {
 	}
 	if !ignored["node_modules"] || !ignored["debug.log"] || ignored["notes.md"] {
 		t.Fatalf("unexpected CheckIgnore result: %+v", ignored)
+	}
+}
+
+func TestStageAllExcludingNegationRenameAndRedact(t *testing.T) {
+	ctx := context.Background()
+	_, workDir, r := initTestRepos(t)
+
+	// Commit initial ignored.txt and keep.txt.
+	if err := os.WriteFile(filepath.Join(workDir, "ignored.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatalf("write ignored.txt: %v", err)
+	}
+	if err := r.StagePath(ctx, workDir, "ignored.txt"); err != nil {
+		t.Fatalf("stage ignored.txt: %v", err)
+	}
+	if err := r.Commit(ctx, workDir, "init"); err != nil {
+		t.Fatalf("commit init: %v", err)
+	}
+
+	// Stage a rename of excluded ignored.txt -> keep.txt; StageAllExcluding must unstage ignored.txt deletion.
+	if _, err := r.Run(ctx, workDir, 0, "mv", "ignored.txt", "keep.txt"); err != nil {
+		t.Fatalf("git mv: %v", err)
+	}
+
+	// Also verify negated bracket glob [!a]*.txt does NOT exclude apple.txt.
+	nested := filepath.Join(workDir, "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "apple.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatalf("write apple.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "berry.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatalf("write berry.txt: %v", err)
+	}
+
+	if err := r.StageAllExcluding(ctx, workDir, []string{"nested/[!a]*.txt", "ignored.txt"}, nil); err != nil {
+		t.Fatalf("StageAllExcluding: %v", err)
+	}
+
+	staged, err := r.StagedFiles(ctx, workDir)
+	if err != nil {
+		t.Fatalf("StagedFiles: %v", err)
+	}
+	joined := strings.Join(staged, ",")
+	if !strings.Contains(joined, "nested/apple.txt") {
+		t.Fatalf("expected nested/apple.txt staged with [!a]*.txt, got %v", staged)
+	}
+	if strings.Contains(joined, "nested/berry.txt") {
+		t.Fatalf("expected nested/berry.txt excluded, got %v", staged)
+	}
+	if strings.Contains(joined, "ignored.txt") {
+		t.Fatalf("expected renamed ignored.txt unstaged, got %v", staged)
+	}
+
+	redacted := redactURLCredentials("fatal: unable to access 'https://alice:secret@example.com/repo.git/': failed")
+	if strings.Contains(redacted, "secret") || strings.Contains(redacted, "alice") {
+		t.Fatalf("credential not redacted: %q", redacted)
+	}
+	if !strings.Contains(redacted, "https://<redacted>@example.com/repo.git/") {
+		t.Fatalf("unexpected redacted URL: %q", redacted)
 	}
 }

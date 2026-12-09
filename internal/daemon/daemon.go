@@ -39,6 +39,7 @@ type repoWorker struct {
 	cancel      context.CancelFunc
 	triggerCh   chan struct{}
 	done        chan struct{}
+	alertMu     sync.Mutex
 	lastAlert   string
 	lastAlertAt time.Time
 }
@@ -733,11 +734,14 @@ func (d *Daemon) maybeNotify(repo config.RepoConfig, rep syncer.SyncReport, err 
 	if !shouldAlert {
 		if rep.State == syncer.StateSynced || rep.State == syncer.StateIdle {
 			d.mu.Lock()
-			if w, ok := d.workers[key]; ok {
+			w := d.workers[key]
+			d.mu.Unlock()
+			if w != nil {
+				w.alertMu.Lock()
 				w.lastAlert = ""
 				w.lastAlertAt = time.Time{}
+				w.alertMu.Unlock()
 			}
-			d.mu.Unlock()
 		}
 		return
 	}
@@ -752,39 +756,30 @@ func (d *Daemon) maybeNotify(repo config.RepoConfig, rep syncer.SyncReport, err 
 	}
 	alertKey := string(rep.State) + "|" + body
 
-	now := time.Now()
-	var (
-		reserved  bool
-		prevAlert string
-		prevAt    time.Time
-		owner     *repoWorker
-	)
 	d.mu.Lock()
-	if w, ok := d.workers[key]; ok {
-		if w.lastAlert == alertKey && now.Sub(w.lastAlertAt) < alertCooldown {
-			d.mu.Unlock()
-			return
-		}
-		prevAlert = w.lastAlert
-		prevAt = w.lastAlertAt
-		w.lastAlert = alertKey
-		w.lastAlertAt = now
-		reserved = true
-		owner = w
-	}
+	w := d.workers[key]
 	d.mu.Unlock()
 
+	if w == nil {
+		if notifyErr := d.notifier.Notify(title, fmt.Sprintf("%s: %s", repo.DisplayName(), body)); notifyErr != nil {
+			d.logWarn(repo.DisplayName(), "desktop notification failed: %v", notifyErr)
+		}
+		return
+	}
+
+	w.alertMu.Lock()
+	defer w.alertMu.Unlock()
+
+	now := time.Now()
+	if w.lastAlert == alertKey && now.Sub(w.lastAlertAt) < alertCooldown {
+		return
+	}
 	if notifyErr := d.notifier.Notify(title, fmt.Sprintf("%s: %s", repo.DisplayName(), body)); notifyErr != nil {
 		d.logWarn(repo.DisplayName(), "desktop notification failed: %v", notifyErr)
-		if reserved {
-			d.mu.Lock()
-			if cur, ok := d.workers[key]; ok && cur == owner && cur.lastAlert == alertKey && cur.lastAlertAt.Equal(now) {
-				cur.lastAlert = prevAlert
-				cur.lastAlertAt = prevAt
-			}
-			d.mu.Unlock()
-		}
+		return
 	}
+	w.lastAlert = alertKey
+	w.lastAlertAt = now
 }
 
 func (d *Daemon) logInfo(repo, format string, args ...any) {

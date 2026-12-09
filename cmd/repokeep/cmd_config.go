@@ -347,7 +347,7 @@ func splitEditorCommand(raw string) ([]string, error) {
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		switch {
-		case ch == '\'' && !inDouble:
+		case ch == '\'' && runtime.GOOS != "windows" && !inDouble:
 			inSingle = !inSingle
 			hasToken = true
 		case ch == '"' && !inSingle:

@@ -92,7 +92,7 @@ func (r *Runner) runWithEnv(ctx context.Context, dir string, timeout time.Durati
 	err := cmd.Run()
 	res := Result{
 		Stdout: stdout.String(),
-		Stderr: stderr.String(),
+		Stderr: redactURLCredentials(stderr.String()),
 	}
 	if err == nil {
 		return res, nil
@@ -104,7 +104,54 @@ func (r *Runner) runWithEnv(ctx context.Context, dir string, timeout time.Durati
 	} else {
 		res.ExitCode = -1
 	}
-	return res, fmt.Errorf("git %s: %w (stderr: %s)", strings.Join(args, " "), err, strings.TrimSpace(res.Stderr))
+	safeArgs := make([]string, len(args))
+	for i, a := range args {
+		safeArgs[i] = redactURLCredentials(a)
+	}
+	return res, fmt.Errorf("git %s: %w (stderr: %s)", strings.Join(safeArgs, " "), err, strings.TrimSpace(res.Stderr))
+}
+
+func redactURLCredentials(s string) string {
+	// Redact scheme://user[:pass]@host without disturbing normal ssh user@host if no scheme,
+	// and also redact embedded URLs inside git error lines.
+	var b strings.Builder
+	rest := s
+	for {
+		idx := strings.Index(rest, "://")
+		if idx == -1 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:idx+3])
+		afterScheme := rest[idx+3:]
+		end := strings.IndexAny(afterScheme, " \t\r\n\"'<>")
+		var urlBody string
+		if end == -1 {
+			urlBody = afterScheme
+			rest = ""
+		} else {
+			urlBody = afterScheme[:end]
+			rest = afterScheme[end:]
+		}
+		slash := strings.IndexByte(urlBody, '/')
+		authority := urlBody
+		tail := ""
+		if slash != -1 {
+			authority = urlBody[:slash]
+			tail = urlBody[slash:]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at != -1 {
+			b.WriteString("<redacted>@")
+			b.WriteString(authority[at+1:])
+			b.WriteString(tail)
+		} else {
+			b.WriteString(urlBody)
+		}
+		if rest == "" {
+			break
+		}
+	}
+	return b.String()
 }
 
 // CheckTools verifies git and git-lfs exist on PATH.
@@ -371,7 +418,7 @@ func (r *Runner) GitCommonDir(ctx context.Context, dir string) (string, error) {
 func (r *Runner) InProgressOperation(ctx context.Context, dir string) (string, error) {
 	gitDir, err := r.GitDir(ctx, dir)
 	if err != nil {
-		gitDir = filepath.Join(dir, ".git")
+		return "", fmt.Errorf("resolve git dir for %s: %w", dir, err)
 	}
 
 	checks := []struct {
@@ -470,7 +517,7 @@ func (r *Runner) StageAllExcluding(ctx context.Context, dir string, ignoreGlobs 
 	if len(ignoreGlobs) == 0 && len(literalSet) == 0 {
 		return nil
 	}
-	staged, err := r.StagedFiles(ctx, dir)
+	staged, err := r.stagedFilesNoRenames(ctx, dir)
 	if err != nil {
 		return err
 	}
@@ -512,7 +559,15 @@ func (r *Runner) HasStagedChanges(ctx context.Context, dir string) (bool, error)
 
 // StagedFiles returns the list of staged relative paths (preserving exact filenames).
 func (r *Runner) StagedFiles(ctx context.Context, dir string) ([]string, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "diff", "--cached", "--name-only", "-z")
+	return r.stagedFilesWithArgs(ctx, dir, "diff", "--cached", "--name-only", "-z")
+}
+
+func (r *Runner) stagedFilesNoRenames(ctx context.Context, dir string) ([]string, error) {
+	return r.stagedFilesWithArgs(ctx, dir, "diff", "--cached", "--name-only", "--no-renames", "-z")
+}
+
+func (r *Runner) stagedFilesWithArgs(ctx context.Context, dir string, args ...string) ([]string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +712,7 @@ func (r *Runner) CheckAttr(ctx context.Context, dir, attr string, relPaths []str
 
 // InspectRemoteAheadBehind computes (ahead, behind) relative to remote/branch without
 // mutating local refs, FETCH_HEAD, index, or object store (safe for dry-run).
-func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, branch string, hasCommits bool) (int, int, bool, Result, error) {
+func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, branch string, hasCommits bool) (ahead int, behind int, remoteExists bool, res Result, retErr error) {
 	exists, remoteSHA, res, err := r.RemoteBranchExists(ctx, dir, remote, branch)
 	if err != nil {
 		return 0, 0, false, res, err
@@ -684,11 +739,11 @@ func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, bran
 			if err != nil {
 				return 0, 0, true, cntRes, err
 			}
-			behind, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
-			return 0, behind, true, cntRes, err
+			b, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
+			return 0, b, true, cntRes, err
 		}
-		ahead, behind, err := r.revListLeftRight(ctx, dir, remoteSHA+"...HEAD")
-		return ahead, behind, true, res, err
+		a, b, err := r.revListLeftRight(ctx, dir, remoteSHA+"...HEAD")
+		return a, b, true, res, err
 	}
 
 	// Isolated fetch into a temporary bare repository using alternates to read local objects.
@@ -701,8 +756,8 @@ func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, bran
 		return 0, 0, true, urlRes, err
 	}
 	remoteURL := strings.TrimSpace(urlRes.Stdout)
-	if remoteURL != "" && !strings.Contains(remoteURL, "://") && !strings.Contains(remoteURL, "@") && !filepath.IsAbs(remoteURL) {
-		// Resolve relative local remote path against dir.
+	if remoteURL != "" && !strings.Contains(remoteURL, "://") && !filepath.IsAbs(remoteURL) {
+		// Resolve relative local remote path (including paths containing '@') against dir.
 		candidate := filepath.Join(dir, remoteURL)
 		if _, statErr := os.Stat(candidate); statErr == nil {
 			remoteURL = candidate
@@ -713,7 +768,11 @@ func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, bran
 	if err != nil {
 		return 0, 0, true, res, fmt.Errorf("create dry-run temp dir: %w", err)
 	}
-	defer removeAllWritable(tmpDir)
+	defer func() {
+		if rmErr := removeAllWritable(tmpDir); rmErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("cleanup dry-run temp repo %s: %w", tmpDir, rmErr))
+		}
+	}()
 
 	if _, err := r.Run(ctx, "", r.LocalTimeout, "init", "--bare", tmpDir); err != nil {
 		return 0, 0, true, res, err
@@ -735,15 +794,15 @@ func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, bran
 		if err != nil {
 			return 0, 0, true, cntRes, err
 		}
-		behind, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
-		return 0, behind, true, cntRes, err
+		b, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
+		return 0, b, true, cntRes, err
 	}
 	revRes, err := r.Run(ctx, "", r.LocalTimeout, "--git-dir="+tmpDir, "rev-list", "--left-right", "--count", "refs/heads/remote-tip..."+localHead)
 	if err != nil {
 		return 0, 0, true, revRes, err
 	}
-	ahead, behind, err := parseRevListLeftRight(revRes.Stdout)
-	return ahead, behind, true, revRes, err
+	a, b, err := parseRevListLeftRight(revRes.Stdout)
+	return a, b, true, revRes, err
 }
 
 func (r *Runner) revListLeftRight(ctx context.Context, dir, refSpec string) (int, int, error) {
@@ -770,7 +829,7 @@ func parseRevListLeftRight(stdout string) (int, int, error) {
 	return ahead, behind, nil
 }
 
-func removeAllWritable(root string) {
+func removeAllWritable(root string) error {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -782,7 +841,7 @@ func removeAllWritable(root string) {
 		}
 		return nil
 	})
-	_ = os.RemoveAll(root)
+	return os.RemoveAll(root)
 }
 
 // ResetHard resets the current branch to ref.

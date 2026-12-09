@@ -108,4 +108,8 @@ func TestReadTailLongLine(t *testing.T) {
 	if len(lines) != 2 || len(lines[0]) != len(longLine) || lines[1] != "last" {
 		t.Fatalf("unexpected ReadTail output: count=%d len0=%d line1=%q", len(lines), len(lines[0]), lines[1])
 	}
+	hugeTail, err := ReadTail(p, 1<<30)
+	if err != nil || len(hugeTail) != 3 {
+		t.Fatalf("ReadTail with large n failed: len=%d err=%v", len(hugeTail), err)
+	}
 }

@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,24 @@ func withConfigLock(path string, exclusive bool, fn func() error) error {
 	}
 	defer f.Close()
 
+	return runWithFlock(f, lockPath, exclusive, fn)
+}
+
+func tryWithSharedConfigLock(path string, fn func() error) error {
+	lockPath := path + ".lock"
+	f, err := os.Open(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return fn()
+		}
+		return fmt.Errorf("open config lock %s: %w", lockPath, err)
+	}
+	defer f.Close()
+
+	return runWithFlock(f, lockPath, false, fn)
+}
+
+func runWithFlock(f *os.File, lockPath string, exclusive bool, fn func() error) error {
 	how := syscall.LOCK_SH
 	if exclusive {
 		how = syscall.LOCK_EX

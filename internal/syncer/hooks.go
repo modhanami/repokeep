@@ -3,6 +3,7 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,7 +61,7 @@ func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo con
 
 	shell, args := hookShellArgs(command)
 	cmd := exec.CommandContext(runCtx, shell, args...)
-	configureHookCmd(cmd, command)
+	cleanupTree := configureHookCmd(cmd, command)
 	cmd.WaitDelay = hookWaitDelay
 	cmd.Dir = repo.Path
 	cmd.Env = append(os.Environ(),
@@ -77,6 +78,9 @@ func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo con
 	cmd.Stderr = out
 
 	if err := cmd.Run(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) || runCtx.Err() != nil {
+			cleanupTree()
+		}
 		detail := strings.TrimSpace(out.String())
 		if len(detail) > 240 {
 			detail = detail[:240] + "..."

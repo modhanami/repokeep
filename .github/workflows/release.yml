@@ -48,7 +48,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           VERSION: ${{ github.ref_name }}
           OUT: ${{ matrix.out }}
-        run: go build -trimpath -ldflags "-s -w -X 'main.version=${VERSION}'" -o "dist/${OUT}" ./cmd/repokeep
+        run: go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${OUT}" ./cmd/repokeep
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

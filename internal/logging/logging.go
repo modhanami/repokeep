@@ -348,7 +348,7 @@ func ReadTail(path string, n int) ([]string, error) {
 		return lines, nil
 	}
 
-	ring := make([]string, n)
+	ring := make([]string, 0, min(n, 256))
 	count := 0
 	for {
 		line, readErr := reader.ReadString('\n')
@@ -358,7 +358,11 @@ func ReadTail(path string, n int) ([]string, error) {
 		if line != "" {
 			line = strings.TrimSuffix(line, "\n")
 			line = strings.TrimSuffix(line, "\r")
-			ring[count%n] = line
+			if len(ring) < n {
+				ring = append(ring, line)
+			} else {
+				ring[count%n] = line
+			}
 			count++
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -369,9 +373,7 @@ func ReadTail(path string, n int) ([]string, error) {
 		return nil, nil
 	}
 	if count <= n {
-		out := make([]string, count)
-		copy(out, ring[:count])
-		return out, nil
+		return ring, nil
 	}
 	start := count % n
 	out := make([]string, n)

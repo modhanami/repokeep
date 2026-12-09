@@ -235,16 +235,17 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 		return err
 	}
 	client := ipc.NewClient(cfgPath)
-	if _, err := client.Ping(ctx); err != nil {
+	ping, err := client.Ping(ctx)
+	if err != nil {
 		fmt.Println("repokeep daemon is not running")
 		return nil
 	}
 	if _, err := client.Shutdown(ctx); err != nil {
 		return err
 	}
-	// On macOS, unload any loaded launchd job so legacy KeepAlive=true plists do not respawn the daemon.
+	// On macOS, unload the loaded launchd job only if it owns this daemon PID/config.
 	if runtime.GOOS == "darwin" {
-		if stopErr := service.StopLoaded(); stopErr != nil {
+		if stopErr := service.StopLoaded(ping.PID, cfgPath); stopErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not unload launchd job: %v\n", stopErr)
 		}
 	}

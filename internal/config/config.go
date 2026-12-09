@@ -207,6 +207,11 @@ func Validate(c *Config) error {
 					return fmt.Errorf("repos[%d].name %q duplicates repos[%d].name", i, r.Name, prev)
 				}
 			}
+			for j := range c.Repos {
+				if j != i && samePath(c.Repos[j].Path, r.Name) {
+					return fmt.Errorf("repos[%d].name %q collides with repos[%d].path", i, r.Name, j)
+				}
+			}
 		}
 		if strings.TrimSpace(r.OversizedPolicy) != "" {
 			r.OversizedPolicy = strings.ToLower(strings.TrimSpace(r.OversizedPolicy))
@@ -269,7 +274,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("stat config %s: %w", path, err)
 	}
 	var cfg Config
-	err := withConfigLock(path, false, func() error {
+	err := tryWithSharedConfigLock(path, func() error {
 		var loadErr error
 		cfg, loadErr = loadUnlocked(path)
 		return loadErr

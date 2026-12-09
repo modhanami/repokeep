@@ -122,11 +122,12 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 			continue
 		}
 
-		ext := strings.ToLower(path.Ext(base))
+		rawExt := path.Ext(base)
+		ext := strings.ToLower(rawExt)
 		if _, isBin := extSet[ext]; isBin {
 			candidates = append(candidates, candidate{
 				relPath: rel,
-				pattern: "*" + ext,
+				pattern: "*" + rawExt,
 			})
 			continue
 		}
@@ -162,8 +163,12 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 
 	attrPath := filepath.Join(repoDir, ".gitattributes")
 	existingRaw, err := os.ReadFile(attrPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Outcome{}, fmt.Errorf("read .gitattributes: %w", err)
+	existingExisted := true
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return Outcome{}, fmt.Errorf("read .gitattributes: %w", err)
+		}
+		existingExisted = false
 	}
 
 	existingPatterns := parseLFSPatterns(string(existingRaw))
@@ -171,11 +176,16 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 	var tracked []string
 
 	for _, c := range candidates {
-		if alreadyLFS != nil && alreadyLFS[c.relPath] == "lfs" {
+		if alreadyLFS != nil {
+			if alreadyLFS[c.relPath] == "lfs" {
+				continue
+			}
+			// Do not let textual matching skip a candidate when Git reports filter != lfs.
+		} else if _, ok := existingPatterns[c.pattern]; ok {
 			continue
 		}
-		if _, ok := existingPatterns[c.pattern]; ok {
-			continue
+		if _, ok := existingPatterns[c.pattern]; ok && alreadyLFS != nil && alreadyLFS[c.relPath] != "lfs" {
+			return Outcome{}, fmt.Errorf(".gitattributes contains %q, but effective Git filter for %q is %q (not lfs)", c.pattern, c.relPath, alreadyLFS[c.relPath])
 		}
 		existingPatterns[c.pattern] = struct{}{}
 		rule := c.pattern + " " + lfsRuleSuffix
@@ -211,44 +221,64 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 		mode = info.Mode().Perm()
 	}
 
-	tmpFile, err := os.CreateTemp(repoDir, ".gitattributes.tmp-*")
-	if err != nil {
-		return Outcome{}, fmt.Errorf("create temp .gitattributes: %w", err)
+	writeAttrFile := func(content []byte) error {
+		tmpFile, err := os.CreateTemp(repoDir, ".gitattributes.tmp-*")
+		if err != nil {
+			return fmt.Errorf("create temp .gitattributes: %w", err)
+		}
+		tmpName := tmpFile.Name()
+		cleanupTmp := func(origErr error) error {
+			if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return errors.Join(origErr, fmt.Errorf("cleanup temp .gitattributes %s: %w", tmpName, rmErr))
+			}
+			return origErr
+		}
+		if err := tmpFile.Chmod(mode); err != nil {
+			_ = tmpFile.Close()
+			return cleanupTmp(fmt.Errorf("chmod temp .gitattributes: %w", err))
+		}
+		if _, err := tmpFile.Write(content); err != nil {
+			_ = tmpFile.Close()
+			return cleanupTmp(fmt.Errorf("write temp .gitattributes: %w", err))
+		}
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			return cleanupTmp(fmt.Errorf("sync temp .gitattributes: %w", err))
+		}
+		if err := tmpFile.Close(); err != nil {
+			return cleanupTmp(fmt.Errorf("close temp .gitattributes: %w", err))
+		}
+		if err := os.Rename(tmpName, attrPath); err != nil {
+			return cleanupTmp(fmt.Errorf("replace .gitattributes: %w", err))
+		}
+		return nil
 	}
-	tmpName := tmpFile.Name()
-	cleanupTmp := func(origErr error) error {
-		if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return errors.Join(origErr, fmt.Errorf("cleanup temp .gitattributes %s: %w", tmpName, rmErr))
+
+	rollbackAttr := func(origErr error) error {
+		if existingExisted {
+			if rbErr := writeAttrFile(existingRaw); rbErr != nil {
+				return errors.Join(origErr, fmt.Errorf("restore .gitattributes: %w", rbErr))
+			}
+			return origErr
+		}
+		if rmErr := os.Remove(attrPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(origErr, fmt.Errorf("remove unverified .gitattributes: %w", rmErr))
 		}
 		return origErr
 	}
-	if err := tmpFile.Chmod(mode); err != nil {
-		_ = tmpFile.Close()
-		return Outcome{}, cleanupTmp(fmt.Errorf("chmod temp .gitattributes: %w", err))
-	}
-	if _, err := tmpFile.WriteString(b.String()); err != nil {
-		_ = tmpFile.Close()
-		return Outcome{}, cleanupTmp(fmt.Errorf("write temp .gitattributes: %w", err))
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return Outcome{}, cleanupTmp(fmt.Errorf("sync temp .gitattributes: %w", err))
-	}
-	if err := tmpFile.Close(); err != nil {
-		return Outcome{}, cleanupTmp(fmt.Errorf("close temp .gitattributes: %w", err))
-	}
-	if err := os.Rename(tmpName, attrPath); err != nil {
-		return Outcome{}, cleanupTmp(fmt.Errorf("replace .gitattributes: %w", err))
+
+	if err := writeAttrFile([]byte(b.String())); err != nil {
+		return Outcome{}, err
 	}
 
 	if opts.CheckFilterAttr != nil && len(tracked) > 0 {
 		verified, err := opts.CheckFilterAttr(tracked)
 		if err != nil {
-			return Outcome{}, fmt.Errorf("verify .gitattributes filter: %w", err)
+			return Outcome{}, rollbackAttr(fmt.Errorf("verify .gitattributes filter: %w", err))
 		}
 		for _, rel := range tracked {
 			if verified[rel] != "lfs" {
-				return Outcome{}, fmt.Errorf("generated .gitattributes rule did not activate filter=lfs for %q (got %q)", rel, verified[rel])
+				return Outcome{}, rollbackAttr(fmt.Errorf("generated .gitattributes rule did not activate filter=lfs for %q (got %q)", rel, verified[rel]))
 			}
 		}
 	}
@@ -267,9 +297,13 @@ func escapeGitAttributesPattern(rel string) (string, error) {
 	}
 	var b strings.Builder
 	b.Grow(len(rel) + 8)
+	anchoredRoot := !strings.Contains(rel, "/")
+	if anchoredRoot {
+		b.WriteByte('/')
+	}
 	for i := 0; i < len(rel); i++ {
 		ch := rel[i]
-		if i == 0 && (ch == '#' || ch == '!' || ch == '"') {
+		if !anchoredRoot && i == 0 && (ch == '#' || ch == '!' || ch == '"') {
 			b.WriteByte('\\')
 			b.WriteByte(ch)
 			continue

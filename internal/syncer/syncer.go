@@ -156,6 +156,46 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, err
 	}
 
+	// Reconcile any interrupted pull attempt where HEAD may already have advanced.
+	if pending.PullAttemptFromHead != "" {
+		curHead := "<unborn>"
+		hasCommitsNow, headErr := s.Git.HasCommits(ctx, repo.Path)
+		if headErr != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to inspect repository HEAD during recovery"
+			return report, headErr
+		}
+		if hasCommitsNow {
+			h, rErr := s.Git.RevParseHead(ctx, repo.Path)
+			if rErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to resolve HEAD during recovery"
+				return report, rErr
+			}
+			curHead = h
+		}
+		if curHead != pending.PullAttemptFromHead {
+			pending.PendingLFSPull = true
+			if pending.PullAttemptWantPostPull {
+				pending.PendingPostPull = true
+			}
+		}
+		pending.PullAttemptFromHead = ""
+		pending.PullAttemptWantPostPull = false
+		if err := savePendingState(gitDir, pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to update recovered sync state"
+			return report, err
+		}
+	}
+
+	// Complete any pending post-pull LFS hydration or hook BEFORE staging/committing/pushing new work.
+	if pending.PendingLFSPull || pending.PendingPostPull {
+		if err := s.completePendingPostPull(ctx, repo, gitDir, &pending, &report); err != nil {
+			return report, err
+		}
+	}
+
 	// Step 2 & 3: Local LFS guardrails, pre_commit_hook, stage, and commit (skipped in pull_only mode).
 	if mode != config.SyncModePullOnly {
 		entries, err := s.Git.StatusPaths(ctx, repo.Path)
@@ -210,12 +250,16 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		stageable := filterStageablePaths(relPaths, effCfg.IgnoreGlobs, lfsOut.SkippedOversized)
 		needsLFSFilter := lfsOut.AttributesUpdated || len(lfsOut.TrackedFiles) > 0
 		if !needsLFSFilter && len(stageable) > 0 {
-			if attrs, attrErr := checkAttrFn(stageable); attrErr == nil {
-				for _, p := range stageable {
-					if attrs[p] == "lfs" {
-						needsLFSFilter = true
-						break
-					}
+			attrs, attrErr := checkAttrFn(stageable)
+			if attrErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to inspect gitattributes filter"
+				return report, fmt.Errorf("check gitattributes filter: %w", attrErr)
+			}
+			for _, p := range stageable {
+				if attrs[p] == "lfs" {
+					needsLFSFilter = true
+					break
 				}
 			}
 		}
@@ -318,7 +362,18 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, nil
 			}
 		}
+		// Persist pull intent BEFORE PullFastForward mutates HEAD so a post-pull failure is always recoverable.
+		pending.PullAttemptFromHead = "<unborn>"
+		pending.PullAttemptWantPostPull = strings.TrimSpace(repo.PostPullHook) != ""
+		if err := savePendingState(gitDir, pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to persist pull intent"
+			return report, err
+		}
 		if pullRes, err := s.Git.PullFastForward(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+			pending.PullAttemptFromHead = ""
+			pending.PullAttemptWantPostPull = false
+			_ = savePendingState(gitDir, pending)
 			if gitexec.IsNetworkError(pullRes.Stderr) {
 				report.State = StateOffline
 				report.Message = "offline: pull failed"
@@ -329,6 +384,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			return report, err
 		}
 		report.Pulled = true
+		pending.PullAttemptFromHead = ""
+		pending.PullAttemptWantPostPull = false
 		pending.PendingLFSPull = true
 		if strings.TrimSpace(repo.PostPullHook) != "" {
 			pending.PendingPostPull = true
@@ -410,8 +467,24 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				report.CompletedAt = nowFn()
 				return report, nil
 			}
+			prePullHead, headErr := s.Git.RevParseHead(ctx, repo.Path)
+			if headErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to capture HEAD before pull"
+				return report, headErr
+			}
+			pending.PullAttemptFromHead = prePullHead
+			pending.PullAttemptWantPostPull = strings.TrimSpace(repo.PostPullHook) != ""
+			if err := savePendingState(gitDir, pending); err != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to persist pull intent"
+				return report, err
+			}
 			pullRes, err := s.Git.PullRebase(ctx, repo.Path, repo.Remote, repo.Branch)
 			if err != nil {
+				pending.PullAttemptFromHead = ""
+				pending.PullAttemptWantPostPull = false
+				_ = savePendingState(gitDir, pending)
 				op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
 				if opErr != nil {
 					report.State = StateNeedsAttention
@@ -438,6 +511,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, err
 			}
 			report.Pulled = true
+			pending.PullAttemptFromHead = ""
+			pending.PullAttemptWantPostPull = false
 			pending.PendingLFSPull = true
 			if strings.TrimSpace(repo.PostPullHook) != "" {
 				pending.PendingPostPull = true
@@ -492,6 +567,13 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			report.Message = "failed to capture HEAD before pull"
 			return report, headErr
 		}
+		pending.PullAttemptFromHead = prePullHead
+		pending.PullAttemptWantPostPull = strings.TrimSpace(repo.PostPullHook) != ""
+		if err := savePendingState(gitDir, pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to persist pull intent"
+			return report, err
+		}
 		pullRes, err := s.Git.PullRebase(ctx, repo.Path, repo.Remote, repo.Branch)
 		if err != nil {
 			op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
@@ -501,6 +583,9 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", err, opErr)
 			}
 			if op != "rebase" {
+				pending.PullAttemptFromHead = ""
+				pending.PullAttemptWantPostPull = false
+				_ = savePendingState(gitDir, pending)
 				if gitexec.IsNetworkError(pullRes.Stderr) {
 					report.State = StateOffline
 					report.Message = "offline: pull failed"
@@ -512,11 +597,23 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				report.Message = "pull failed (worktree preserved)"
 				return report, err
 			}
-			// Rebase conflict: abort back to prePullHead, preserve local work on conflict branch, then fast-forward.
+			// Rebase conflict: abort back to prePullHead, verify clean worktree, preserve local work on conflict branch, then fast-forward.
 			if abortErr := s.Git.RebaseAbort(ctx, repo.Path); abortErr != nil {
 				report.State = StateNeedsAttention
 				report.Message = "rebase conflict: rebase --abort failed"
 				return report, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", err, abortErr)
+			}
+			if dirtyAfterAbort, stErr := s.Git.StatusPaths(ctx, repo.Path); stErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "rebase conflict: failed to inspect worktree after abort"
+				return report, fmt.Errorf("inspect worktree after rebase abort: %w", stErr)
+			} else if len(dirtyAfterAbort) > 0 {
+				pending.PullAttemptFromHead = ""
+				pending.PullAttemptWantPostPull = false
+				_ = savePendingState(gitDir, pending)
+				report.State = StateNeedsAttention
+				report.Message = "rebase conflict aborted with uncommitted worktree changes (reset skipped to prevent data loss)"
+				return report, fmt.Errorf("worktree has %d uncommitted path(s) after rebase abort", len(dirtyAfterAbort))
 			}
 			conflictBranch := fmt.Sprintf("sync-conflict/%s-%s", s.host(), nowFn().UTC().Format("20060102-150405"))
 			if bErr := s.Git.CreateBranchAt(ctx, repo.Path, conflictBranch, prePullHead); bErr != nil {
@@ -525,17 +622,32 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, bErr
 			}
 			if _, pErr := s.Git.Push(ctx, repo.Path, repo.Remote, conflictBranch); pErr != nil {
+				pending.PullAttemptFromHead = ""
+				pending.PullAttemptWantPostPull = false
+				_ = savePendingState(gitDir, pending)
 				report.State = StateNeedsAttention
 				report.ConflictBranch = conflictBranch
 				report.Message = fmt.Sprintf("conflict branch %s created locally (push failed)", conflictBranch)
 				return report, pErr
 			}
+			pending.PullAttemptFromHead = prePullHead
+			pending.PullAttemptWantPostPull = false
+			if err := savePendingState(gitDir, pending); err != nil {
+				report.State = StateNeedsAttention
+				report.ConflictBranch = conflictBranch
+				report.Message = "failed to persist conflict reset intent"
+				return report, err
+			}
 			if rErr := s.Git.ResetHard(ctx, repo.Path, repo.Remote+"/"+repo.Branch); rErr != nil {
+				pending.PullAttemptFromHead = ""
+				_ = savePendingState(gitDir, pending)
 				report.State = StateNeedsAttention
 				report.ConflictBranch = conflictBranch
 				report.Message = "failed to fast-forward after conflict"
 				return report, rErr
 			}
+			pending.PullAttemptFromHead = ""
+			pending.PullAttemptWantPostPull = false
 			pending.PendingLFSPull = true
 			if err := savePendingState(gitDir, pending); err != nil {
 				report.State = StateNeedsAttention
@@ -571,6 +683,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		}
 
 		report.Pulled = true
+		pending.PullAttemptFromHead = ""
+		pending.PullAttemptWantPostPull = false
 		pending.PendingLFSPull = true
 		if strings.TrimSpace(repo.PostPullHook) != "" {
 			pending.PendingPostPull = true
@@ -580,16 +694,17 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			report.Message = "failed to persist pending sync state"
 			return report, err
 		}
-
-		ahead, _, err = s.Git.AheadBehind(ctx, repo.Path, repo.Remote, repo.Branch)
-		if err != nil {
-			report.State = StateNeedsAttention
-			report.Message = "failed to recompute ahead count"
-			return report, err
-		}
 	}
 
 	if err := s.completePendingPostPull(ctx, repo, gitDir, &pending, &report); err != nil {
+		return report, err
+	}
+
+	// Recompute ahead count after pull and post_pull_hook so any hook-created commits are pushed.
+	ahead, _, err = s.Git.AheadBehind(ctx, repo.Path, repo.Remote, repo.Branch)
+	if err != nil {
+		report.State = StateNeedsAttention
+		report.Message = "failed to recompute ahead count"
 		return report, err
 	}
 

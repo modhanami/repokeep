@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -39,6 +40,15 @@ func TestSplitEditorCommand(t *testing.T) {
 	}
 	if _, err := splitEditorCommand(`"unterminated`); err == nil {
 		t.Fatal("expected unterminated quote to fail")
+	}
+	if runtime.GOOS == "windows" {
+		winParts, err := splitEditorCommand(`C:\Tools\O'Brien\editor.exe --wait`)
+		if err != nil {
+			t.Fatalf("splitEditorCommand apostrophe on Windows: %v", err)
+		}
+		if len(winParts) != 2 || winParts[0] != `C:\Tools\O'Brien\editor.exe` || winParts[1] != "--wait" {
+			t.Fatalf("unexpected Windows apostrophe parts: %#v", winParts)
+		}
 	}
 }
 

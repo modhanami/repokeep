@@ -90,10 +90,13 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 	n.mu.Unlock()
 
 	openWithFallback := func(label, target string) {
+		reportWaitErr := func(err error) {
+			_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s: %v", label, err))
+		}
 		_, err := os.Stat(target)
 		if err == nil {
-			if openErr := openTextFile(target); openErr != nil {
-				_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s: %v", label, openErr))
+			if openErr := openTextFile(target, reportWaitErr); openErr != nil {
+				reportWaitErr(openErr)
 			}
 			return
 		}
@@ -101,7 +104,9 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 			_ = n.Notify("repokeep open error", fmt.Sprintf("could not inspect %s: %v", label, err))
 			return
 		}
-		if openErr := openPath(filepath.Dir(target)); openErr != nil {
+		if openErr := openPath(filepath.Dir(target), func(err error) {
+			_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s directory: %v", label, err))
+		}); openErr != nil {
 			_ = n.Notify("repokeep open error", fmt.Sprintf("could not open %s directory: %v", label, openErr))
 		}
 	}
@@ -161,8 +166,11 @@ func (n *NativeUI) Run(ctx context.Context, initialRepos []RepoMenuSpec, cb Nati
 						n.mu.Unlock()
 						if p != "" {
 							go func(dir string) {
-								if err := openPath(dir); err != nil {
+								reportErr := func(err error) {
 									_ = n.Notify("repokeep open error", fmt.Sprintf("could not open folder %s: %v", dir, err))
+								}
+								if err := openPath(dir, reportErr); err != nil {
+									reportErr(err)
 								}
 							}(p)
 						}

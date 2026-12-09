@@ -225,4 +225,43 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("expected gone.txt to be deleted after ResolveKeepLocal, stat err=%v", err)
 		}
 	})
+
+	t.Run("Failed post_pull partial tracked output is not committed before hook retry", func(t *testing.T) {
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		sA := New(r)
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+
+		if err := os.WriteFile(filepath.Join(cloneA, "trigger.md"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatalf("write trigger.md: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A: %v", err)
+		}
+
+		// Hook writes partial.txt then fails.
+		repoB := config.RepoConfig{
+			Name:         "notes",
+			Path:         cloneB,
+			Branch:       "main",
+			Remote:       "origin",
+			PostPullHook: `echo partial > partial.txt && exit 1`,
+		}
+		if rep, err := sB.SyncOnce(ctx, repoB, cfg); err == nil || rep.State != StateNeedsAttention {
+			t.Fatalf("expected post_pull hook failure, got rep=%+v err=%v", rep, err)
+		}
+
+		// Retry with a still-failing hook: partial.txt must NOT be committed while hook is still failing.
+		if rep, err := sB.SyncOnce(ctx, repoB, cfg); err == nil || rep.CommittedFiles != 0 {
+			t.Fatalf("expected failed post_pull retry not to commit partial.txt, got rep=%+v err=%v", rep, err)
+		}
+
+		// Fix hook -> hook finishes, then partial.txt is committed and pushed cleanly.
+		repoB.PostPullHook = `echo done > partial.txt`
+		rep3, err := sB.SyncOnce(ctx, repoB, cfg)
+		if err != nil || rep3.State != StateSynced || !rep3.Pushed {
+			t.Fatalf("expected clean recovery and push after hook fix, got rep=%+v err=%v", rep3, err)
+		}
+	})
 }

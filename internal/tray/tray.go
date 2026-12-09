@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/modhanami/repokeep/internal/syncer"
@@ -57,8 +58,10 @@ func ColorForState(state syncer.RepoState) Color {
 
 // ConsoleUI logs tray state updates and alerts to a writer until native tray UI is wired.
 type ConsoleUI struct {
-	Out     io.Writer
-	LastErr error
+	Out io.Writer
+
+	mu      sync.Mutex
+	lastErr error
 }
 
 // NewConsoleUI creates a ConsoleUI writing to stdout by default.
@@ -69,6 +72,13 @@ func NewConsoleUI(w io.Writer) *ConsoleUI {
 	return &ConsoleUI{Out: w}
 }
 
+// LastErr returns the most recent output error recorded by ConsoleUI.
+func (c *ConsoleUI) LastErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastErr
+}
+
 // Update prints a single structured status line.
 func (c *ConsoleUI) Update(snap StatusSnapshot) {
 	out := c.Out
@@ -77,7 +87,10 @@ func (c *ConsoleUI) Update(snap StatusSnapshot) {
 	}
 	ts := snap.UpdatedAt.Format("15:04:05")
 	if _, err := fmt.Fprintf(out, "[%s] [%s] %s: %s (%s)\n", ts, snap.Color, snap.RepoPath, snap.State, snap.Message); err != nil {
-		c.LastErr = fmt.Errorf("write status update: %w", err)
+		writeErr := fmt.Errorf("write status update: %w", err)
+		c.mu.Lock()
+		c.lastErr = writeErr
+		c.mu.Unlock()
 		if out != os.Stderr {
 			_, _ = fmt.Fprintf(os.Stderr, "console status write failed: %v\n", err)
 		}
@@ -91,8 +104,11 @@ func (c *ConsoleUI) Notify(title, body string) error {
 		out = os.Stdout
 	}
 	if _, err := fmt.Fprintf(out, "[ALERT] %s: %s\n", title, body); err != nil {
-		c.LastErr = fmt.Errorf("write alert: %w", err)
-		return c.LastErr
+		writeErr := fmt.Errorf("write alert: %w", err)
+		c.mu.Lock()
+		c.lastErr = writeErr
+		c.mu.Unlock()
+		return writeErr
 	}
 	return nil
 }

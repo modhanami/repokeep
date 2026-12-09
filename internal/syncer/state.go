@@ -11,8 +11,19 @@ import (
 const pendingStateFileName = "repokeep-state.json"
 
 type pendingSyncState struct {
-	PendingLFSPull  bool `json:"pending_lfs_pull,omitempty"`
-	PendingPostPull bool `json:"pending_post_pull,omitempty"`
+	PendingLFSPull          bool   `json:"pending_lfs_pull,omitempty"`
+	PendingPostPull         bool   `json:"pending_post_pull,omitempty"`
+	PullAttemptFromHead     string `json:"pull_attempt_from_head,omitempty"`
+	PullAttemptWantPostPull bool   `json:"pull_attempt_want_post_pull,omitempty"`
+	PendingDeleteConflict   string `json:"pending_delete_conflict,omitempty"`
+}
+
+func (s pendingSyncState) empty() bool {
+	return !s.PendingLFSPull &&
+		!s.PendingPostPull &&
+		s.PullAttemptFromHead == "" &&
+		!s.PullAttemptWantPostPull &&
+		s.PendingDeleteConflict == ""
 }
 
 func loadPendingState(gitDir string) (pendingSyncState, error) {
@@ -39,7 +50,7 @@ func savePendingState(gitDir string, st pendingSyncState) error {
 		return nil
 	}
 	p := filepath.Join(gitDir, pendingStateFileName)
-	if !st.PendingLFSPull && !st.PendingPostPull {
+	if st.empty() {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove pending sync state %s: %w", p, err)
 		}

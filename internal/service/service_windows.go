@@ -92,7 +92,7 @@ func Install(binaryPath, configPath string) error {
 }
 
 // StopLoaded is a no-op on Windows where the Run key does not respawn exited processes.
-func StopLoaded() error {
+func StopLoaded(targetPID int, configPath string) error {
 	return nil
 }
 

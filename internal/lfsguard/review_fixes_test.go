@@ -45,8 +45,8 @@ func TestReviewFixesLFSGuard(t *testing.T) {
 	if !strings.Contains(content, `assets/data\[1\].csv `) {
 		t.Fatalf("expected escaped brackets in .gitattributes, got:\n%s", content)
 	}
-	if !strings.Contains(content, `\#notes.csv `) {
-		t.Fatalf("expected escaped leading # in .gitattributes, got:\n%s", content)
+	if !strings.Contains(content, `/#notes.csv `) {
+		t.Fatalf("expected root-anchored /#notes.csv in .gitattributes, got:\n%s", content)
 	}
 	if strings.Contains(content, "debug.dat") {
 		t.Fatalf("nested-ignored file should not be tracked in .gitattributes:\n%s", content)

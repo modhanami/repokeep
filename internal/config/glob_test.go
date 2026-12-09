@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMatchIgnoreGlob(t *testing.T) {
 	cases := []struct {
@@ -20,6 +23,11 @@ func TestMatchIgnoreGlob(t *testing.T) {
 		{"file.log", "**/file.log", true},
 		{"nested/debug.dat", `nested\*.dat`, true},
 		{"nested/debug.dat", "./nested/*.dat", true},
+		{"nested/apple.txt", "nested/[!a]*.txt", false},
+		{"nested/berry.txt", "nested/[!a]*.txt", true},
+		{"nested/apple.txt", "[!a]*.txt", false},
+		{"nested/berry.txt", "[!a]*.txt", true},
+		{strings.Repeat("a/", 25) + "b", strings.Repeat("**/a/", 8) + "z", false},
 		{"nested/debug.dat", "", false},
 	}
 	for _, tc := range cases {

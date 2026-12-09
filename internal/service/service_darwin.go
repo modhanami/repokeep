@@ -188,12 +188,23 @@ func isLaunchdJobLoaded(domain string) (bool, error) {
 	return false, fmt.Errorf("check launchd job status: %w (%s)", err, strings.TrimSpace(string(out)))
 }
 
-// StopLoaded unloads the current-session launchd job if it is loaded (ensuring legacy KeepAlive=true plists stay stopped).
-func StopLoaded() error {
+// StopLoaded unloads the current-session launchd job only when it belongs to the
+// specified daemon PID or configPath (so stopping a different config leaves other jobs untouched).
+func StopLoaded(targetPID int, configPath string) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	loaded, err := isLaunchdJobLoaded(domain)
-	if err != nil || !loaded {
-		return err
+	out, err := exec.Command("launchctl", "print", domain+"/"+ServiceLabel).CombinedOutput()
+	if err != nil {
+		if isLaunchdNotLoaded(out) {
+			return nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || exitErr.ExitCode() == 3) {
+			return nil
+		}
+		return fmt.Errorf("check launchd job status: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if !launchdJobMatchesTarget(string(out), targetPID, configPath) {
+		return nil
 	}
 	bootOut, bootErr := exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).CombinedOutput()
 	if bootErr == nil || isLaunchdNotLoaded(bootOut) {
@@ -206,6 +217,22 @@ func StopLoaded() error {
 		}
 	}
 	return fmt.Errorf("stop launchd job: %w (%s)", bootErr, strings.TrimSpace(string(bootOut)))
+}
+
+func launchdJobMatchesTarget(printOut string, targetPID int, configPath string) bool {
+	if targetPID > 0 {
+		pidNeedle := fmt.Sprintf("pid = %d", targetPID)
+		for _, line := range strings.Split(printOut, "\n") {
+			if strings.TrimSpace(line) == pidNeedle {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.TrimSpace(configPath) != "" {
+		return strings.Contains(printOut, configPath)
+	}
+	return true
 }
 
 // Uninstall unloads and removes the macOS LaunchAgent plist.

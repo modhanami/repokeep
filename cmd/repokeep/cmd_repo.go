@@ -280,7 +280,7 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 		if findErr != nil {
 			return findErr
 		}
-		resolvedTarget = repo.Path
+		resolvedTarget = ipcRepoTarget(repo)
 	}
 
 	// Prefer IPC when daemon is running so config and live workers stay synchronized.
@@ -376,12 +376,16 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 				}
 			} else {
 				resolvedTarget := ""
-				if strings.TrimSpace(target) != "" {
+				var selected []config.RepoConfig
+				if strings.TrimSpace(target) == "" {
+					selected = cfg.Repos
+				} else {
 					_, repo, findErr := cfg.FindRepo(target)
 					if findErr != nil {
 						return findErr
 					}
-					resolvedTarget = repo.Path
+					resolvedTarget = ipcRepoTarget(repo)
+					selected = []config.RepoConfig{*repo}
 				}
 				client := ipc.NewClient(cfgPath)
 				if _, pingErr := client.Ping(ctx); pingErr == nil {
@@ -391,16 +395,6 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 					}
 					items = res.Results
 				} else {
-					var selected []config.RepoConfig
-					if resolvedTarget == "" {
-						selected = cfg.Repos
-					} else {
-						_, repo, err := cfg.FindRepo(resolvedTarget)
-						if err != nil {
-							return err
-						}
-						selected = []config.RepoConfig{*repo}
-					}
 					s := syncer.New(gitexec.NewRunner())
 					for _, repo := range selected {
 						rep, syncErr := s.SyncOnce(ctx, repo, cfg)
@@ -478,6 +472,16 @@ func formatFilePreview(files []string, limit int) string {
 		return strings.Join(files, ", ")
 	}
 	return fmt.Sprintf("%s, +%d more", strings.Join(files[:limit], ", "), len(files)-limit)
+}
+
+func ipcRepoTarget(repo *config.RepoConfig) string {
+	if repo == nil {
+		return ""
+	}
+	if strings.TrimSpace(repo.Name) != "" {
+		return repo.Name
+	}
+	return repo.Path
 }
 
 func notifyReload(ctx context.Context, cfgPath string) (bool, error) {
