@@ -1168,6 +1168,9 @@ func (s *Syncer) commitsCommuteOnPath(ctx context.Context, repoDir, earlierSHA, 
 		!isRegularTextBlob(lCur, lCurMode, lCurOK) {
 		return false, nil
 	}
+	if rPrevMode != rCurMode && lPrevMode != lCurMode {
+		return false, nil
+	}
 	// Apply candidate patch (lPrev->lCur) onto earlierSHA^ (rPrev); conflict or no-op means dependency.
 	m1, clean1, err := s.Git.MergeFile(ctx, repoDir, rPrev, lPrev, lCur, false)
 	if err != nil {
@@ -1200,6 +1203,9 @@ func (s *Syncer) patchFullySubsumedOnPath(ctx context.Context, repoDir, candidat
 	if !isRegularTextBlob(parent, pMode, pOK) ||
 		!isRegularTextBlob(commit, cMode, cOK) ||
 		!isRegularTextBlob(target, tMode, tOK) {
+		return false, nil
+	}
+	if pMode != cMode && tMode != cMode {
 		return false, nil
 	}
 	// --ours resolves conflicting hunks to target while still applying any non-conflicting hunk missing in target.

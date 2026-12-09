@@ -1178,6 +1178,16 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if exists, err := r.LocalBranchExists(ctx, cloneB, movedBranch); err != nil || !exists {
 			t.Fatalf("expected moved branch retained after OID mismatch (exists=%v err=%v)", exists, err)
 		}
+		wtDir := filepath.Join(t.TempDir(), "wt")
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "worktree", "add", wtDir, movedBranch); err != nil {
+			t.Fatalf("add linked worktree: %v", err)
+		}
+		if err := r.DeleteLocalBranchIfMatch(ctx, cloneB, movedBranch, movedSHA); err == nil {
+			t.Fatal("expected DeleteLocalBranchIfMatch to refuse deleting branch checked out in linked worktree")
+		}
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "worktree", "remove", "--force", wtDir); err != nil {
+			t.Fatalf("remove linked worktree: %v", err)
+		}
 		if err := r.DeleteLocalBranchIfMatch(ctx, cloneB, movedBranch, movedSHA); err != nil {
 			t.Fatalf("DeleteLocalBranchIfMatch matching OID failed: %v", err)
 		}
@@ -1999,6 +2009,89 @@ func TestReviewFixesSyncer(t *testing.T) {
 			}
 			if !strings.Contains(string(got), "localA") || !strings.Contains(string(got), "b2") {
 				t.Fatalf("expected both retained line1 (localA) and upstream line9 (b2), got %q", string(got))
+			}
+		})
+
+		t.Run("ModeChangeRevertedKept", func(t *testing.T) {
+			_, cloneA, cloneB, r := setupTwoClones(t)
+			sA := New(r)
+			sB := New(r)
+			cfg := config.DefaultConfig()
+			repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+			repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+			if err := os.WriteFile(filepath.Join(cloneA, "run.sh"), []byte("echo v0\n"), 0o644); err != nil {
+				t.Fatalf("write run.sh base: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A0: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A (B): %v", err)
+			}
+			if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+				t.Fatalf("sync B (B): %v", err)
+			}
+
+			// Local commits L1 updating run.sh content (v1) AND executable mode (+x -> 100755).
+			if err := os.WriteFile(filepath.Join(cloneB, "run.sh"), []byte("echo v1\n"), 0o755); err != nil {
+				t.Fatalf("write local run.sh v1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "run.sh"); err != nil {
+				t.Fatalf("stage local run.sh: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "update-index", "--chmod=+x", "run.sh"); err != nil {
+				t.Fatalf("chmod +x local run.sh: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1 content + chmod +x"); err != nil {
+				t.Fatalf("commit local L1: %v", err)
+			}
+
+			// Upstream resets to A, applies L1' (v1 + 100755), then commits E updating content (v2) AND reverting mode (-x -> 100644).
+			if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+				t.Fatalf("reset cloneA to A: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "run.sh"), []byte("echo v1\n"), 0o755); err != nil {
+				t.Fatalf("write upstream run.sh v1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "run.sh"); err != nil {
+				t.Fatalf("stage upstream run.sh: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "update-index", "--chmod=+x", "run.sh"); err != nil {
+				t.Fatalf("chmod +x upstream run.sh: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream L1 prime"); err != nil {
+				t.Fatalf("commit upstream L1': %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "run.sh"), []byte("echo v2\n"), 0o644); err != nil {
+				t.Fatalf("write upstream run.sh v2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "run.sh"); err != nil {
+				t.Fatalf("stage upstream run.sh v2: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "update-index", "--chmod=-x", "run.sh"); err != nil {
+				t.Fatalf("chmod -x upstream run.sh: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream edit v2 + revert chmod"); err != nil {
+				t.Fatalf("commit E: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+				t.Fatalf("force push E: %v", err)
+			}
+
+			rep, err := sB.SyncOnce(ctx, repoB, cfg)
+			if err != nil {
+				t.Fatalf("SyncOnce failed on mode revert: rep=%+v err=%v", rep, err)
+			}
+			if rep.ConflictBranch == "" {
+				t.Fatalf("expected conflict backup branch instead of silently losing 100755 mode, got %+v", rep)
+			}
+			_, mode, exists, err := r.BlobAtRev(ctx, cloneB, rep.ConflictBranch, "run.sh")
+			if err != nil || !exists || mode != "100755" {
+				t.Fatalf("expected conflict branch to preserve run.sh mode 100755, got mode=%q exists=%v err=%v", mode, exists, err)
 			}
 		})
 	})

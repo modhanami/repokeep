@@ -359,13 +359,24 @@ func (r *Runner) DeleteBranch(ctx context.Context, dir, branch string, force boo
 	return err
 }
 
-// DeleteLocalBranchIfMatch atomically deletes refs/heads/<branch> only if it still points at expectedSHA.
+// DeleteLocalBranchIfMatch atomically deletes refs/heads/<branch> only if it still points at expectedSHA
+// and is not currently checked out in any worktree.
 func (r *Runner) DeleteLocalBranchIfMatch(ctx context.Context, dir, branch, expectedSHA string) error {
 	s := strings.TrimSpace(expectedSHA)
 	if !isValidHexSHA(s) || strings.Trim(s, "0") == "" {
 		return fmt.Errorf("invalid expected OID %q for atomic delete of %q", expectedSHA, branch)
 	}
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "update-ref", "-d", "refs/heads/"+branch, s)
+	wtRes, err := r.Run(ctx, dir, r.LocalTimeout, "worktree", "list", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("inspect worktrees before deleting %s: %w", branch, err)
+	}
+	wantLine := "branch refs/heads/" + branch
+	for _, line := range strings.Split(wtRes.Stdout, "\n") {
+		if strings.TrimRight(line, "\r") == wantLine {
+			return fmt.Errorf("branch %q is checked out in a worktree", branch)
+		}
+	}
+	_, err = r.Run(ctx, dir, r.LocalTimeout, "update-ref", "--no-deref", "-d", "refs/heads/"+branch, s)
 	return err
 }
 
@@ -905,12 +916,16 @@ func (r *Runner) BlobAtRev(ctx context.Context, dir, rev, path string) ([]byte, 
 }
 
 // MergeFile runs a pure content 3-way merge using `git merge-file -p [--ours]` without touching index or worktree.
-func (r *Runner) MergeFile(ctx context.Context, dir string, ours, base, theirs []byte, favorOurs bool) ([]byte, bool, error) {
+func (r *Runner) MergeFile(ctx context.Context, dir string, ours, base, theirs []byte, favorOurs bool) (merged []byte, clean bool, retErr error) {
 	tmpDir, err := os.MkdirTemp("", "repokeep-mf-*")
 	if err != nil {
 		return nil, false, fmt.Errorf("create merge-file temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if rmErr := os.RemoveAll(tmpDir); rmErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("remove merge-file temp dir: %w", rmErr))
+		}
+	}()
 
 	oursPath := filepath.Join(tmpDir, "ours")
 	basePath := filepath.Join(tmpDir, "base")
@@ -961,7 +976,7 @@ func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev strin
 }
 
 // RebaseOntoDropping runs native interactive rebase --onto while turning confirmed integrated dropSHAs into drop lines.
-func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamRev string, dropSHAs []string) (Result, error) {
+func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamRev string, dropSHAs []string) (res Result, retErr error) {
 	if len(dropSHAs) == 0 {
 		return r.RebaseOnto(ctx, dir, ontoRev, upstreamRev)
 	}
@@ -978,7 +993,11 @@ func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamR
 		return Result{}, fmt.Errorf("create rebase sequence script: %w", err)
 	}
 	seqPath := seqFile.Name()
-	defer os.Remove(seqPath)
+	defer func() {
+		if rmErr := os.Remove(seqPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			retErr = errors.Join(retErr, fmt.Errorf("remove rebase sequence script: %w", rmErr))
+		}
+	}()
 
 	dropList := strings.Join(normalized, " ")
 	script := "#!/bin/sh\n" +
