@@ -117,6 +117,9 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 	if cur != repo.Branch {
 		return fmt.Errorf("repo %s is on branch %q, expected pinned branch %q", repo.DisplayName(), cur, repo.Branch)
 	}
+	if conflictBranch == repo.Branch {
+		return fmt.Errorf("conflict branch %q matches pinned branch on %s", conflictBranch, repo.DisplayName())
+	}
 
 	gitDir, err := runner.GitDir(ctx, repo.Path)
 	if err != nil {
@@ -272,7 +275,7 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		}
 		verifiedLegacy = nil
 	}
-	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
+	if err := runner.DeleteLocalBranchIfMatch(ctx, repo.Path, conflictBranch, conflictSHA); err != nil {
 		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
 	}
 	if _, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {

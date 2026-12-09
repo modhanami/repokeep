@@ -359,6 +359,16 @@ func (r *Runner) DeleteBranch(ctx context.Context, dir, branch string, force boo
 	return err
 }
 
+// DeleteLocalBranchIfMatch atomically deletes refs/heads/<branch> only if it still points at expectedSHA.
+func (r *Runner) DeleteLocalBranchIfMatch(ctx context.Context, dir, branch, expectedSHA string) error {
+	s := strings.TrimSpace(expectedSHA)
+	if !isValidHexSHA(s) || strings.Trim(s, "0") == "" {
+		return fmt.Errorf("invalid expected OID %q for atomic delete of %q", expectedSHA, branch)
+	}
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "update-ref", "-d", "refs/heads/"+branch, s)
+	return err
+}
+
 // DeleteRemoteBranch deletes a branch on remote.
 func (r *Runner) DeleteRemoteBranch(ctx context.Context, dir, remote, branch string) (Result, error) {
 	return r.Run(ctx, dir, r.NetworkTimeout, "push", remote, "--delete", branch)
@@ -850,37 +860,86 @@ func (r *Runner) CommitTouchedPaths(ctx context.Context, dir, commitSHA string) 
 	return paths, nil
 }
 
-// DiffPathsEqual reports whether revA and revB have identical contents across all listed paths.
-func (r *Runner) DiffPathsEqual(ctx context.Context, dir, revA, revB string, paths []string) (bool, error) {
-	if len(paths) == 0 {
-		return true, nil
+// DiffChangedPaths returns the set of repository-relative paths whose content or mode differs between revA and revB.
+func (r *Runner) DiffChangedPaths(ctx context.Context, dir, revA, revB string) (map[string]bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "diff", "--no-renames", "--name-only", "-z", revA, revB)
+	if err != nil {
+		return nil, err
 	}
-	args := []string{"diff", "--quiet", revA, revB, "--"}
-	for _, p := range paths {
-		args = append(args, ":(top,literal)"+p)
+	changed := make(map[string]bool)
+	for _, p := range strings.Split(res.Stdout, "\x00") {
+		if p != "" {
+			changed[p] = true
+		}
 	}
-	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
-	if err == nil {
-		return true, nil
-	}
-	if res.ExitCode == 1 {
-		return false, nil
-	}
-	return false, err
+	return changed, nil
 }
 
-// MergeTreeCheck performs an in-memory 3-way tree merge of theirsRev onto oursRev using baseRev.
-// Returns clean=true and the resulting tree OID when merge succeeds, clean=false on conflict, or an error.
-func (r *Runner) MergeTreeCheck(ctx context.Context, dir, baseRev, oursRev, theirsRev string) (bool, string, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-tree", "--write-tree", "--merge-base="+baseRev, oursRev, theirsRev)
+// BlobAtRev retrieves the raw object bytes and mode of path at rev using a literal root-relative pathspec.
+func (r *Runner) BlobAtRev(ctx context.Context, dir, rev, path string) ([]byte, string, bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "ls-tree", "-z", rev, "--", ":(top,literal)"+path)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if res.Stdout == "" {
+		return nil, "", false, nil
+	}
+	first := strings.SplitN(res.Stdout, "\x00", 2)[0]
+	tab := strings.IndexByte(first, '\t')
+	if tab == -1 {
+		return nil, "", false, fmt.Errorf("unexpected ls-tree output for %s at %s: %q", path, rev, res.Stdout)
+	}
+	meta := strings.Fields(first[:tab])
+	if len(meta) < 3 {
+		return nil, "", false, fmt.Errorf("unexpected ls-tree metadata for %s at %s: %q", path, rev, res.Stdout)
+	}
+	mode, objType, oid := meta[0], meta[1], meta[2]
+	if objType != "blob" {
+		return nil, mode, true, nil
+	}
+	catRes, err := r.Run(ctx, dir, r.LocalTimeout, "cat-file", "blob", oid)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return []byte(catRes.Stdout), mode, true, nil
+}
+
+// MergeFile runs a pure content 3-way merge using `git merge-file -p [--ours]` without touching index or worktree.
+func (r *Runner) MergeFile(ctx context.Context, dir string, ours, base, theirs []byte, favorOurs bool) ([]byte, bool, error) {
+	tmpDir, err := os.MkdirTemp("", "repokeep-mf-*")
+	if err != nil {
+		return nil, false, fmt.Errorf("create merge-file temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	oursPath := filepath.Join(tmpDir, "ours")
+	basePath := filepath.Join(tmpDir, "base")
+	theirsPath := filepath.Join(tmpDir, "theirs")
+	for _, f := range []struct {
+		p string
+		b []byte
+	}{
+		{oursPath, ours},
+		{basePath, base},
+		{theirsPath, theirs},
+	} {
+		if err := os.WriteFile(f.p, f.b, 0o600); err != nil {
+			return nil, false, fmt.Errorf("write merge-file input: %w", err)
+		}
+	}
+	args := []string{"merge-file", "-p"}
+	if favorOurs {
+		args = append(args, "--ours")
+	}
+	args = append(args, oursPath, basePath, theirsPath)
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
 	if err == nil {
-		firstLine := strings.TrimSpace(strings.SplitN(res.Stdout, "\n", 2)[0])
-		return true, firstLine, nil
+		return []byte(res.Stdout), true, nil
 	}
-	if res.ExitCode == 1 {
-		return false, "", nil
+	if res.ExitCode >= 1 && res.ExitCode < 128 {
+		return []byte(res.Stdout), false, nil
 	}
-	return false, "", err
+	return nil, false, err
 }
 
 func isValidHexSHA(s string) bool {

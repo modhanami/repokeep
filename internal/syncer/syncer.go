@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1140,6 +1141,75 @@ func (s *Syncer) applyRebase(ctx context.Context, repo config.RepoConfig, target
 	return rebaseConflictAborted, rErr
 }
 
+func isRegularTextBlob(data []byte, mode string, exists bool) bool {
+	return exists && (mode == "100644" || mode == "100755") && bytes.IndexByte(data, 0) == -1
+}
+
+func (s *Syncer) commitsCommuteOnPath(ctx context.Context, repoDir, earlierSHA, candidateSHA, path string) (bool, error) {
+	rPrev, rPrevMode, rPrevOK, err := s.Git.BlobAtRev(ctx, repoDir, earlierSHA+"^", path)
+	if err != nil {
+		return false, err
+	}
+	rCur, rCurMode, rCurOK, err := s.Git.BlobAtRev(ctx, repoDir, earlierSHA, path)
+	if err != nil {
+		return false, err
+	}
+	lPrev, lPrevMode, lPrevOK, err := s.Git.BlobAtRev(ctx, repoDir, candidateSHA+"^", path)
+	if err != nil {
+		return false, err
+	}
+	lCur, lCurMode, lCurOK, err := s.Git.BlobAtRev(ctx, repoDir, candidateSHA, path)
+	if err != nil {
+		return false, err
+	}
+	if !isRegularTextBlob(rPrev, rPrevMode, rPrevOK) ||
+		!isRegularTextBlob(rCur, rCurMode, rCurOK) ||
+		!isRegularTextBlob(lPrev, lPrevMode, lPrevOK) ||
+		!isRegularTextBlob(lCur, lCurMode, lCurOK) {
+		return false, nil
+	}
+	// Apply candidate patch (lPrev->lCur) onto earlierSHA^ (rPrev); conflict or no-op means dependency.
+	m1, clean1, err := s.Git.MergeFile(ctx, repoDir, rPrev, lPrev, lCur, false)
+	if err != nil {
+		return false, err
+	}
+	if !clean1 || bytes.Equal(m1, rPrev) {
+		return false, nil
+	}
+	// Reapply earlier patch (rPrev->rCur) onto m1; it must apply cleanly and yield lCur.
+	m2, clean2, err := s.Git.MergeFile(ctx, repoDir, m1, rPrev, rCur, false)
+	if err != nil {
+		return false, err
+	}
+	return clean2 && bytes.Equal(m2, lCur), nil
+}
+
+func (s *Syncer) patchFullySubsumedOnPath(ctx context.Context, repoDir, candidateSHA, targetHead, path string) (bool, error) {
+	parent, pMode, pOK, err := s.Git.BlobAtRev(ctx, repoDir, candidateSHA+"^", path)
+	if err != nil {
+		return false, err
+	}
+	commit, cMode, cOK, err := s.Git.BlobAtRev(ctx, repoDir, candidateSHA, path)
+	if err != nil {
+		return false, err
+	}
+	target, tMode, tOK, err := s.Git.BlobAtRev(ctx, repoDir, targetHead, path)
+	if err != nil {
+		return false, err
+	}
+	if !isRegularTextBlob(parent, pMode, pOK) ||
+		!isRegularTextBlob(commit, cMode, cOK) ||
+		!isRegularTextBlob(target, tMode, tOK) {
+		return false, nil
+	}
+	// --ours resolves conflicting hunks to target while still applying any non-conflicting hunk missing in target.
+	merged, clean, err := s.Git.MergeFile(ctx, repoDir, target, parent, commit, true)
+	if err != nil {
+		return false, err
+	}
+	return clean && bytes.Equal(merged, target), nil
+}
+
 func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, targetHead, replayBase, mergeBase string) ([]string, error) {
 	if replayBase == "" {
 		return nil, nil
@@ -1158,22 +1228,17 @@ func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, ta
 	if !hasCandidate {
 		return nil, nil
 	}
-	targetTree, err := s.Git.RevParse(ctx, repoDir, targetHead+"^{tree}")
-	if err != nil || strings.TrimSpace(targetTree) == "" {
-		return nil, fmt.Errorf("resolve target tree %s: %w", targetHead, err)
-	}
-	targetTree = strings.TrimSpace(targetTree)
 	upstreamIDs, err := s.Git.UpstreamPatchIDs(ctx, repoDir, mergeBase, targetHead)
 	if err != nil {
 		return nil, fmt.Errorf("compute upstream patch-ids: %w", err)
 	}
 
-	retainedPaths := make(map[string]bool)
+	retainedByPath := make(map[string][]string)
 	consumedFwd := make(map[string]int)
 	markRetainedPaths := func(sha string, precomputed []string) error {
 		if precomputed != nil {
 			for _, p := range precomputed {
-				retainedPaths[p] = true
+				retainedByPath[p] = append(retainedByPath[p], sha)
 			}
 			return nil
 		}
@@ -1189,7 +1254,7 @@ func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, ta
 			return fmt.Errorf("list touched paths for %s: %w", sha, err)
 		}
 		for _, p := range paths {
-			retainedPaths[p] = true
+			retainedByPath[p] = append(retainedByPath[p], sha)
 		}
 		return nil
 	}
@@ -1233,14 +1298,23 @@ func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, ta
 		if len(paths) == 0 {
 			continue
 		}
-		retainedOverlap := false
+		dependentOnRetained := false
 		for _, p := range paths {
-			if retainedPaths[p] {
-				retainedOverlap = true
+			for _, earlierSHA := range retainedByPath[p] {
+				commutes, err := s.commitsCommuteOnPath(ctx, repoDir, earlierSHA, e.SHA, p)
+				if err != nil {
+					return nil, fmt.Errorf("check replay dependency for %s against %s on %q: %w", e.SHA, earlierSHA, p, err)
+				}
+				if !commutes {
+					dependentOnRetained = true
+					break
+				}
+			}
+			if dependentOnRetained {
 				break
 			}
 		}
-		if retainedOverlap {
+		if dependentOnRetained {
 			_ = markRetainedPaths(e.SHA, paths)
 			continue
 		}
@@ -1260,26 +1334,33 @@ func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, ta
 			_ = markRetainedPaths(e.SHA, paths)
 			continue
 		}
-		anyPathReverted := false
+		changedFromParent, err := s.Git.DiffChangedPaths(ctx, repoDir, e.SHA+"^", targetHead)
+		if err != nil {
+			return nil, fmt.Errorf("diff %s^ to target: %w", e.SHA, err)
+		}
+		changedFromCommit, err := s.Git.DiffChangedPaths(ctx, repoDir, e.SHA, targetHead)
+		if err != nil {
+			return nil, fmt.Errorf("diff %s to target: %w", e.SHA, err)
+		}
+		allSubsumed := true
 		for _, p := range paths {
-			same, err := s.Git.DiffPathsEqual(ctx, repoDir, e.SHA+"^", targetHead, []string{p})
-			if err != nil {
-				return nil, fmt.Errorf("compare touched path %q against target for %s: %w", p, e.SHA, err)
+			if !changedFromParent[p] {
+				allSubsumed = false
+				break
 			}
-			if same {
-				anyPathReverted = true
+			if !changedFromCommit[p] {
+				continue
+			}
+			subsumed, err := s.patchFullySubsumedOnPath(ctx, repoDir, e.SHA, targetHead, p)
+			if err != nil {
+				return nil, fmt.Errorf("verify subsumed patch on %q for %s: %w", p, e.SHA, err)
+			}
+			if !subsumed {
+				allSubsumed = false
 				break
 			}
 		}
-		if anyPathReverted {
-			_ = markRetainedPaths(e.SHA, paths)
-			continue
-		}
-		clean, mergedTree, err := s.Git.MergeTreeCheck(ctx, repoDir, e.SHA+"^", targetHead, e.SHA)
-		if err != nil {
-			return nil, fmt.Errorf("check 3-way merge of %s onto %s: %w", e.SHA, targetHead, err)
-		}
-		if clean && mergedTree != targetTree {
+		if !allSubsumed {
 			_ = markRetainedPaths(e.SHA, paths)
 			continue
 		}
