@@ -79,7 +79,9 @@ func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo con
 
 	if err := cmd.Run(); err != nil {
 		if errors.Is(err, exec.ErrWaitDelay) || runCtx.Err() != nil {
-			cleanupTree()
+			if cleanupErr := cleanupTree(); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("process tree cleanup: %w", cleanupErr))
+			}
 		}
 		detail := strings.TrimSpace(out.String())
 		if len(detail) > 240 {

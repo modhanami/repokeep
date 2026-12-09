@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,9 +20,9 @@ import (
 type Handler interface {
 	Ping() PingResponse
 	Status(ctx context.Context) StatusResponse
-	Sync(ctx context.Context, target string) (SyncResponse, error)
+	Sync(ctx context.Context, req TargetRequest) (SyncResponse, error)
 	Reload() (ActionResponse, error)
-	SetPaused(target string, paused bool) (ActionResponse, error)
+	SetPaused(req TargetRequest, paused bool) (ActionResponse, error)
 	Shutdown()
 	Logger() *logging.Logger
 }
@@ -57,7 +58,7 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		res, err := h.Sync(r.Context(), req.Target)
+		res, err := h.Sync(r.Context(), req)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -78,7 +79,7 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		res, err := h.SetPaused(req.Target, true)
+		res, err := h.SetPaused(req, true)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -91,7 +92,7 @@ func NewServer(configPath string, h Handler) (*Server, error) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		res, err := h.SetPaused(req.Target, false)
+		res, err := h.SetPaused(req, false)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -186,6 +187,9 @@ func decodeTargetRequest(r *http.Request) (TargetRequest, error) {
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		return TargetRequest{}, errors.New("unexpected trailing data in JSON request body")
+	}
+	if strings.TrimSpace(req.Target) != "" && strings.TrimSpace(req.Path) != "" {
+		return TargetRequest{}, errors.New("target and path are mutually exclusive")
 	}
 	return req, nil
 }

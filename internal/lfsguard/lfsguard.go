@@ -172,6 +172,7 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 	}
 
 	existingPatterns := parseLFSPatterns(string(existingRaw))
+	addedPatterns := make(map[string]struct{})
 	var toAppend []string
 	var tracked []string
 
@@ -187,10 +188,13 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 		if _, ok := existingPatterns[c.pattern]; ok && alreadyLFS != nil && alreadyLFS[c.relPath] != "lfs" {
 			return Outcome{}, fmt.Errorf(".gitattributes contains %q, but effective Git filter for %q is %q (not lfs)", c.pattern, c.relPath, alreadyLFS[c.relPath])
 		}
-		existingPatterns[c.pattern] = struct{}{}
+		tracked = append(tracked, c.relPath)
+		if _, ok := addedPatterns[c.pattern]; ok {
+			continue
+		}
+		addedPatterns[c.pattern] = struct{}{}
 		rule := c.pattern + " " + lfsRuleSuffix
 		toAppend = append(toAppend, rule)
-		tracked = append(tracked, c.relPath)
 	}
 
 	if len(toAppend) == 0 {

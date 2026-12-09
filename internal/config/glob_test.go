@@ -27,6 +27,13 @@ func TestMatchIgnoreGlob(t *testing.T) {
 		{"nested/berry.txt", "nested/[!a]*.txt", true},
 		{"nested/apple.txt", "[!a]*.txt", false},
 		{"nested/berry.txt", "[!a]*.txt", true},
+		{"!notes.txt", "[[!]*.txt", true},
+		{"[notes.txt", "[[!]*.txt", true},
+		{"^notes.txt", "[[!]*.txt", false},
+		{"]notes.txt", "[!]]*.txt", false},
+		{"anotes.txt", "[!]]*.txt", true},
+		{"!a.txt", "[]!][!a]*.txt", false},
+		{"!b.txt", "[]!][!a]*.txt", true},
 		{strings.Repeat("a/", 25) + "b", strings.Repeat("**/a/", 8) + "z", false},
 		{"nested/debug.dat", "", false},
 	}

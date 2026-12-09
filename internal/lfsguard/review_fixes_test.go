@@ -51,4 +51,66 @@ func TestReviewFixesLFSGuard(t *testing.T) {
 	if strings.Contains(content, "debug.dat") {
 		t.Fatalf("nested-ignored file should not be tracked in .gitattributes:\n%s", content)
 	}
+
+	t.Run("multiple files sharing new binary extension emit one rule and verify all candidates", func(t *testing.T) {
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "a.png"), []byte("png1"), 0o644); err != nil {
+			t.Fatalf("write a.png: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "b.png"), []byte("png2"), 0o644); err != nil {
+			t.Fatalf("write b.png: %v", err)
+		}
+		calls := 0
+		var verifiedPaths []string
+		res, err := InspectAndTrack(binDir, []string{"a.png", "b.png"}, Options{
+			ThresholdMB: 10,
+			MaxFileMB:   50,
+			Extensions:  []string{".png"},
+			CheckFilterAttr: func(paths []string) (map[string]string, error) {
+				calls++
+				out := make(map[string]string, len(paths))
+				if calls == 1 {
+					for _, p := range paths {
+						out[p] = "unset"
+					}
+					return out, nil
+				}
+				verifiedPaths = append([]string(nil), paths...)
+				for _, p := range paths {
+					out[p] = "lfs"
+				}
+				return out, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("InspectAndTrack multiple pngs: %v", err)
+		}
+		if len(res.AddedRules) != 1 || res.AddedRules[0] != "*.png "+lfsRuleSuffix {
+			t.Fatalf("unexpected AddedRules: %#v", res.AddedRules)
+		}
+		if len(verifiedPaths) != 2 {
+			t.Fatalf("expected post-write verification of both files, got %#v", verifiedPaths)
+		}
+	})
+
+	t.Run("existing pattern in .gitattributes with unset effective filter errors", func(t *testing.T) {
+		errDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(errDir, ".gitattributes"), []byte("*.png "+lfsRuleSuffix+"\n"), 0o644); err != nil {
+			t.Fatalf("write .gitattributes: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(errDir, "a.png"), []byte("png"), 0o644); err != nil {
+			t.Fatalf("write a.png: %v", err)
+		}
+		_, err := InspectAndTrack(errDir, []string{"a.png"}, Options{
+			ThresholdMB: 10,
+			MaxFileMB:   50,
+			Extensions:  []string{".png"},
+			CheckFilterAttr: func(paths []string) (map[string]string, error) {
+				return map[string]string{"a.png": "unset"}, nil
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error when .gitattributes pattern exists but effective filter is unset")
+		}
+	})
 }

@@ -264,4 +264,254 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("expected clean recovery and push after hook fix, got rep=%+v err=%v", rep3, err)
 		}
 	})
+
+	t.Run("Interrupted pull after HEAD advances preserves post_pull recovery", func(t *testing.T) {
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		sA := New(r)
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+
+		if err := os.WriteFile(filepath.Join(cloneA, "incoming.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatalf("write incoming.txt: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A: %v", err)
+		}
+
+		// Install a slow post-merge hook in cloneB that signals when HEAD has fast-forwarded.
+		gitDirB, err := r.GitDir(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("GitDir B: %v", err)
+		}
+		hooksDir := filepath.Join(gitDirB, "hooks")
+		if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+			t.Fatalf("mkdir hooks: %v", err)
+		}
+		markerPath := filepath.ToSlash(filepath.Join(gitDirB, "post-merge.started"))
+		hookScript := "#!/bin/sh\necho started > \"" + markerPath + "\"\nsleep 2\n"
+		postMergeHook := filepath.Join(hooksDir, "post-merge")
+		if err := os.WriteFile(postMergeHook, []byte(hookScript), 0o755); err != nil {
+			t.Fatalf("write post-merge hook: %v", err)
+		}
+
+		repoB := config.RepoConfig{
+			Name:         "notes",
+			Path:         cloneB,
+			Branch:       "main",
+			Remote:       "origin",
+			PostPullHook: "echo ok > post_pull_recovered.txt",
+		}
+		pullCtx, cancelPull := context.WithCancel(ctx)
+		type syncOut struct {
+			rep SyncReport
+			err error
+		}
+		doneCh := make(chan syncOut, 1)
+		go func() {
+			rep, err := sB.SyncOnce(pullCtx, repoB, cfg)
+			doneCh <- syncOut{rep: rep, err: err}
+		}()
+
+		deadline := time.Now().Add(10 * time.Second)
+		started := false
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(markerPath); statErr == nil {
+				started = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !started {
+			cancelPull()
+			<-doneCh
+			t.Fatal("timed out waiting for post-merge hook marker")
+		}
+		cancelPull()
+		res := <-doneCh
+		if res.err == nil {
+			t.Fatalf("expected canceled pull error, got nil (rep=%+v)", res.rep)
+		}
+
+		// Remove native slow hook, then verify next sync runs PostPullHook even though behind==0 now.
+		_ = os.Remove(postMergeHook)
+		rep2, err := sB.SyncOnce(ctx, repoB, cfg)
+		if err != nil || rep2.State != StateSynced {
+			t.Fatalf("recovery SyncOnce failed: rep=%+v err=%v", rep2, err)
+		}
+		if !containsString(rep2.HooksRun, "post_pull") {
+			t.Fatalf("expected post_pull hook on recovery, got HooksRun=%v", rep2.HooksRun)
+		}
+	})
+
+	t.Run("Interrupted pull followed by manual commit without remote merge skips PostPullHook", func(t *testing.T) {
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		sA := New(r)
+		sB := New(r)
+		cfgA := config.DefaultConfig()
+		cfgB := config.DefaultConfig()
+		cfgB.SyncMode = config.SyncModePullOnly
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+
+		if err := os.WriteFile(filepath.Join(cloneA, "remote.txt"), []byte("remote\n"), 0o644); err != nil {
+			t.Fatalf("write remote.txt: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfgA); err != nil {
+			t.Fatalf("sync A: %v", err)
+		}
+		if _, err := r.Fetch(ctx, cloneB, "origin", "main"); err != nil {
+			t.Fatalf("fetch B: %v", err)
+		}
+		fromHead, err := r.RevParseHead(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("RevParseHead B: %v", err)
+		}
+		targetHead, err := r.RevParse(ctx, cloneB, "refs/remotes/origin/main")
+		if err != nil {
+			t.Fatalf("RevParse target: %v", err)
+		}
+		gitDirB, err := r.GitDir(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("GitDir B: %v", err)
+		}
+		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+			st.PullAttemptFromHead = fromHead
+			st.PullAttemptTargetHead = targetHead
+			st.PullAttemptWantPostPull = true
+		}); err != nil {
+			t.Fatalf("updatePendingState: %v", err)
+		}
+
+		// Simulate manual local commit on pinned branch without incorporating targetHead.
+		if err := os.WriteFile(filepath.Join(cloneB, "manual.txt"), []byte("local\n"), 0o644); err != nil {
+			t.Fatalf("write manual.txt: %v", err)
+		}
+		if err := r.StagePath(ctx, cloneB, "manual.txt"); err != nil {
+			t.Fatalf("StagePath manual.txt: %v", err)
+		}
+		if err := r.Commit(ctx, cloneB, "manual local commit"); err != nil {
+			t.Fatalf("Commit manual.txt: %v", err)
+		}
+		// Keep a dirty untracked file so pull_only pauses before pulling remote.txt.
+		if err := os.WriteFile(filepath.Join(cloneB, "dirty.txt"), []byte("uncommitted\n"), 0o644); err != nil {
+			t.Fatalf("write dirty.txt: %v", err)
+		}
+		repoB := config.RepoConfig{
+			Name:         "notes",
+			Path:         cloneB,
+			Branch:       "main",
+			Remote:       "origin",
+			PostPullHook: "echo spurious > spurious_hook.txt",
+		}
+		rep, err := sB.SyncOnce(ctx, repoB, cfgB)
+		if err != nil || rep.State != StatePaused {
+			t.Fatalf("expected auto-paused pull_only without running post_pull, got rep=%+v err=%v", rep, err)
+		}
+		if containsString(rep.HooksRun, "post_pull") {
+			t.Fatalf("expected no post_pull hook after manual commit, got HooksRun=%v", rep.HooksRun)
+		}
+	})
+
+	t.Run("ResolveKeepLocal preserves PendingPostPull and verifies conflict metadata", func(t *testing.T) {
+		_, cloneA, cloneB, r := setupTwoClones(t)
+		sA := New(r)
+		sB := New(r)
+		cfg := config.DefaultConfig()
+		repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatalf("write doc.txt: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A: %v", err)
+		}
+		if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+			t.Fatalf("sync B: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("remote version\n"), 0o644); err != nil {
+			t.Fatalf("write remote version: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneB, "doc.txt"), []byte("local version\n"), 0o644); err != nil {
+			t.Fatalf("write local version: %v", err)
+		}
+		rep, err := sB.SyncOnce(ctx, repoB, cfg)
+		if err != nil || rep.ConflictBranch == "" {
+			t.Fatalf("expected conflict branch, got rep=%+v err=%v", rep, err)
+		}
+
+		gitDirB, err := r.GitDir(ctx, cloneB)
+		if err != nil {
+			t.Fatalf("GitDir B: %v", err)
+		}
+		conflictSHA, err := r.RevParse(ctx, cloneB, "refs/heads/"+rep.ConflictBranch)
+		if err != nil {
+			t.Fatalf("RevParse conflict branch: %v", err)
+		}
+		remoteURL, err := r.RemoteURL(ctx, cloneB, repoB.Remote)
+		if err != nil {
+			t.Fatalf("RemoteURL: %v", err)
+		}
+
+		// Verify RemoteBranchExists SHA check refuses deleting a modified remote conflict branch
+		// while preserving PendingPostPull.
+		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+			st.PendingPostPull = true
+			st.PendingDeleteConflict = &pendingConflictCleanup{
+				Branch:    rep.ConflictBranch,
+				Remote:    repoB.Remote,
+				RemoteURL: remoteURL,
+				BranchSHA: conflictSHA,
+				PinnedRef: repoB.Branch,
+			}
+		}); err != nil {
+			t.Fatalf("updatePendingState exact: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "push", "-f", repoB.Remote, "HEAD:refs/heads/"+rep.ConflictBranch); err != nil {
+			t.Fatalf("tamper remote conflict branch: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, rep.ConflictBranch); err == nil {
+			t.Fatal("expected ResolveKeepLocal to refuse deleting remote conflict branch whose SHA changed")
+		}
+
+		// Restore remote conflict branch to conflictSHA, mark stale RemoteURL/BranchSHA so full
+		// resolution re-applies local version instead of blind resume, and verify PendingPostPull survives.
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "push", "-f", repoB.Remote, "refs/heads/"+rep.ConflictBranch+":refs/heads/"+rep.ConflictBranch); err != nil {
+			t.Fatalf("restore remote conflict branch: %v", err)
+		}
+		if _, err := updatePendingState(gitDirB, func(st *pendingSyncState) {
+			st.PendingDeleteConflict = &pendingConflictCleanup{
+				Branch:    rep.ConflictBranch,
+				Remote:    repoB.Remote,
+				RemoteURL: remoteURL + "-stale",
+				BranchSHA: "0000000000000000000000000000000000000000",
+				PinnedRef: repoB.Branch,
+			}
+		}); err != nil {
+			t.Fatalf("updatePendingState stale metadata: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, rep.ConflictBranch); err != nil {
+			t.Fatalf("ResolveKeepLocal after stale metadata: %v", err)
+		}
+		gotDoc, err := os.ReadFile(filepath.Join(cloneB, "doc.txt"))
+		if err != nil {
+			t.Fatalf("read doc.txt: %v", err)
+		}
+		if strings.TrimSpace(string(gotDoc)) != "local version" {
+			t.Fatalf("expected full resolution to apply local version, got %q", string(gotDoc))
+		}
+		gotSt, err := loadPendingState(gitDirB)
+		if err != nil {
+			t.Fatalf("loadPendingState: %v", err)
+		}
+		if !gotSt.PendingPostPull {
+			t.Fatal("expected ResolveKeepLocal to preserve PendingPostPull=true")
+		}
+		if gotSt.PendingDeleteConflict != nil {
+			t.Fatalf("expected PendingDeleteConflict cleared, got %+v", gotSt.PendingDeleteConflict)
+		}
+	})
 }

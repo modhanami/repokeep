@@ -632,6 +632,15 @@ func (r *Runner) RebaseAbort(ctx context.Context, dir string) error {
 	return err
 }
 
+// RevParse resolves rev via `git rev-parse --verify`.
+func (r *Runner) RevParse(ctx context.Context, dir, rev string) (string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "--verify", rev)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
 // RevParseHead returns the full commit hash of HEAD.
 func (r *Runner) RevParseHead(ctx context.Context, dir string) (string, error) {
 	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "HEAD")
@@ -639,6 +648,27 @@ func (r *Runner) RevParseHead(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(res.Stdout), nil
+}
+
+// RemoteURL returns the configured URL for remote via `git remote get-url`.
+func (r *Runner) RemoteURL(ctx context.Context, dir, remote string) (string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "remote", "get-url", remote)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
+// IsAncestor reports whether ancestor is an ancestor of descendant.
+func (r *Runner) IsAncestor(ctx context.Context, dir, ancestor, descendant string) (bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-base", "--is-ancestor", ancestor, descendant)
+	if err == nil {
+		return true, nil
+	}
+	if res.ExitCode == 1 {
+		return false, nil
+	}
+	return false, err
 }
 
 // CreateBranch creates a branch at current HEAD without switching to it.

@@ -100,6 +100,13 @@ func (c *Client) Sync(ctx context.Context, target string) (SyncResponse, error) 
 	return out, err
 }
 
+// SyncPath requests an immediate sync for a specific normalized repository path.
+func (c *Client) SyncPath(ctx context.Context, repoPath string) (SyncResponse, error) {
+	var out SyncResponse
+	err := c.doJSON(ctx, http.MethodPost, "/sync", TargetRequest{Path: repoPath}, &out)
+	return out, err
+}
+
 // Reload tells the daemon to reload config.toml and reconcile watchers.
 func (c *Client) Reload(ctx context.Context) (ActionResponse, error) {
 	var out ActionResponse
@@ -114,10 +121,24 @@ func (c *Client) Pause(ctx context.Context, target string) (ActionResponse, erro
 	return out, err
 }
 
+// PausePath pauses a specific repository path.
+func (c *Client) PausePath(ctx context.Context, repoPath string) (ActionResponse, error) {
+	var out ActionResponse
+	err := c.doJSON(ctx, http.MethodPost, "/pause", TargetRequest{Path: repoPath}, &out)
+	return out, err
+}
+
 // Resume resumes target (or all repos if empty).
 func (c *Client) Resume(ctx context.Context, target string) (ActionResponse, error) {
 	var out ActionResponse
 	err := c.doJSON(ctx, http.MethodPost, "/resume", TargetRequest{Target: target}, &out)
+	return out, err
+}
+
+// ResumePath resumes a specific repository path.
+func (c *Client) ResumePath(ctx context.Context, repoPath string) (ActionResponse, error) {
+	var out ActionResponse
+	err := c.doJSON(ctx, http.MethodPost, "/resume", TargetRequest{Path: repoPath}, &out)
 	return out, err
 }
 

@@ -274,23 +274,28 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 		return err
 	}
 
-	resolvedTarget := ""
+	resolvedPath := ""
 	if strings.TrimSpace(target) != "" {
 		_, repo, findErr := cfg.FindRepo(target)
 		if findErr != nil {
 			return findErr
 		}
-		resolvedTarget = ipcRepoTarget(repo)
+		resolvedPath = repo.Path
 	}
 
 	// Prefer IPC when daemon is running so config and live workers stay synchronized.
 	client := ipc.NewClient(cfgPath)
 	if _, err := client.Ping(ctx); err == nil {
 		var res ipc.ActionResponse
-		if paused {
-			res, err = client.Pause(ctx, resolvedTarget)
-		} else {
-			res, err = client.Resume(ctx, resolvedTarget)
+		switch {
+		case resolvedPath != "" && paused:
+			res, err = client.PausePath(ctx, resolvedPath)
+		case resolvedPath != "" && !paused:
+			res, err = client.ResumePath(ctx, resolvedPath)
+		case paused:
+			res, err = client.Pause(ctx, "")
+		default:
+			res, err = client.Resume(ctx, "")
 		}
 		if err != nil {
 			return err
@@ -304,7 +309,15 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 
 	var count int
 	if _, err := config.Update(cfgPath, func(c *config.Config) error {
-		n, setErr := c.SetPaused(resolvedTarget, paused)
+		var (
+			n      int
+			setErr error
+		)
+		if resolvedPath != "" {
+			n, setErr = c.SetPausedByPath(resolvedPath, paused)
+		} else {
+			n, setErr = c.SetPaused("", paused)
+		}
 		if setErr != nil {
 			return setErr
 		}
@@ -375,7 +388,7 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 					items = append(items, item)
 				}
 			} else {
-				resolvedTarget := ""
+				resolvedPath := ""
 				var selected []config.RepoConfig
 				if strings.TrimSpace(target) == "" {
 					selected = cfg.Repos
@@ -384,12 +397,20 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 					if findErr != nil {
 						return findErr
 					}
-					resolvedTarget = ipcRepoTarget(repo)
+					resolvedPath = repo.Path
 					selected = []config.RepoConfig{*repo}
 				}
 				client := ipc.NewClient(cfgPath)
 				if _, pingErr := client.Ping(ctx); pingErr == nil {
-					res, err := client.Sync(ctx, resolvedTarget)
+					var (
+						res ipc.SyncResponse
+						err error
+					)
+					if resolvedPath != "" {
+						res, err = client.SyncPath(ctx, resolvedPath)
+					} else {
+						res, err = client.Sync(ctx, "")
+					}
 					if err != nil {
 						return err
 					}
@@ -472,16 +493,6 @@ func formatFilePreview(files []string, limit int) string {
 		return strings.Join(files, ", ")
 	}
 	return fmt.Sprintf("%s, +%d more", strings.Join(files[:limit], ", "), len(files)-limit)
-}
-
-func ipcRepoTarget(repo *config.RepoConfig) string {
-	if repo == nil {
-		return ""
-	}
-	if strings.TrimSpace(repo.Name) != "" {
-		return repo.Name
-	}
-	return repo.Path
 }
 
 func notifyReload(ctx context.Context, cfgPath string) (bool, error) {

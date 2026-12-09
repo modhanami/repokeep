@@ -283,3 +283,39 @@ extra_ignore_globs = ["*.cache"]
 		t.Fatal("expected disallowed key 'branch' in .repokeep.toml to fail")
 	}
 }
+
+func TestValidateAliasPathCollisionCaseFoldingAndByPathLookup(t *testing.T) {
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repoA")
+	repoB := filepath.Join(base, "notes")
+
+	cfg := DefaultConfig()
+	if err := cfg.AddRepo(RepoConfig{Name: strings.ToUpper(repoB), Path: repoA}); err != nil {
+		t.Fatalf("AddRepo A: %v", err)
+	}
+	if err := cfg.AddRepo(RepoConfig{Name: "notes-alias", Path: repoB}); err != nil {
+		t.Fatalf("AddRepo B: %v", err)
+	}
+	if err := Validate(&cfg); err == nil {
+		t.Fatal("expected Validate to reject alias colliding with another repo path regardless of case")
+	}
+
+	// Verify FindRepoByPath and SetPausedByPath match only Path, ignoring aliases.
+	cfg2 := DefaultConfig()
+	if err := cfg2.AddRepo(RepoConfig{Name: repoB, Path: repoA}); err != nil {
+		t.Fatalf("AddRepo2 A: %v", err)
+	}
+	if err := cfg2.AddRepo(RepoConfig{Name: "work", Path: repoB}); err != nil {
+		t.Fatalf("AddRepo2 B: %v", err)
+	}
+	if _, r, err := cfg2.FindRepoByPath(repoB); err != nil || !samePath(r.Path, repoB) {
+		t.Fatalf("FindRepoByPath(%q) got r=%+v err=%v, want %q", repoB, r, err, repoB)
+	}
+	if _, _, err := cfg2.FindRepoByPath("work"); err == nil {
+		t.Fatal("expected FindRepoByPath not to match alias 'work'")
+	}
+	n, err := cfg2.SetPausedByPath(repoB, true)
+	if err != nil || n != 1 || cfg2.Repos[0].Paused || !cfg2.Repos[1].Paused {
+		t.Fatalf("SetPausedByPath(%q) unexpected result n=%d err=%v repos=%+v", repoB, n, err, cfg2.Repos)
+	}
+}

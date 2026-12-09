@@ -64,25 +64,51 @@ func MatchesAnyIgnoreGlob(relPath string, globs []string) bool {
 }
 
 // translateGitBracketNegation converts Git glob character-class negation '[!...]'
-// into Go path.Match negation '[^...]'.
+// into Go path.Match negation '[^...]' only at character-class opening.
 func translateGitBracketNegation(seg string) string {
 	if !strings.Contains(seg, "[!") {
 		return seg
 	}
 	var b strings.Builder
 	b.Grow(len(seg))
+	inClass := false
+	classItems := 0
 	for i := 0; i < len(seg); i++ {
 		if seg[i] == '\\' && i+1 < len(seg) {
 			b.WriteByte(seg[i])
 			b.WriteByte(seg[i+1])
+			if inClass {
+				classItems++
+			}
 			i++
 			continue
 		}
-		if seg[i] == '[' && i+1 < len(seg) && seg[i+1] == '!' {
-			b.WriteString("[^")
-			i++
+		if !inClass {
+			if seg[i] == '[' {
+				inClass = true
+				classItems = 0
+				b.WriteByte('[')
+				if i+1 < len(seg) && (seg[i+1] == '!' || seg[i+1] == '^') {
+					b.WriteByte('^')
+					i++
+				}
+				continue
+			}
+			b.WriteByte(seg[i])
 			continue
 		}
+		if seg[i] == ']' && classItems > 0 {
+			inClass = false
+			b.WriteByte(']')
+			continue
+		}
+		if seg[i] == ']' && classItems == 0 {
+			// Go's path.Match closes [...] on the first unescaped ']'; escape literal leading ']'.
+			b.WriteString(`\]`)
+			classItems++
+			continue
+		}
+		classItems++
 		b.WriteByte(seg[i])
 	}
 	return b.String()

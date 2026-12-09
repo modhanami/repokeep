@@ -208,7 +208,7 @@ func Validate(c *Config) error {
 				}
 			}
 			for j := range c.Repos {
-				if j != i && samePath(c.Repos[j].Path, r.Name) {
+				if j != i && (strings.EqualFold(c.Repos[j].Path, r.Name) || samePathFold(c.Repos[j].Path, r.Name)) {
 					return fmt.Errorf("repos[%d].name %q collides with repos[%d].path", i, r.Name, j)
 				}
 			}
@@ -474,6 +474,20 @@ func (c *Config) FindRepo(target string) (int, *RepoConfig, error) {
 	return -1, nil, fmt.Errorf("repo not registered: %s", target)
 }
 
+// FindRepoByPath resolves target strictly by normalized repository path without matching aliases or basenames.
+func (c *Config) FindRepoByPath(repoPath string) (int, *RepoConfig, error) {
+	abs, err := normalizePath(repoPath)
+	if err != nil {
+		return -1, nil, err
+	}
+	for i := range c.Repos {
+		if samePath(c.Repos[i].Path, abs) {
+			return i, &c.Repos[i], nil
+		}
+	}
+	return -1, nil, fmt.Errorf("repo not registered: %s", repoPath)
+}
+
 // AddRepo inserts or updates a repo entry by normalized path, preserving existing
 // per-repo overrides when updating an already-registered path.
 func (c *Config) AddRepo(repo RepoConfig) error {
@@ -525,6 +539,26 @@ func (c *Config) RemoveRepo(target string) (bool, error) {
 	return true, nil
 }
 
+// SetPausedByPath updates the paused flag strictly by normalized repository path,
+// or all repos if repoPath is empty.
+func (c *Config) SetPausedByPath(repoPath string, paused bool) (int, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		for i := range c.Repos {
+			c.Repos[i].Paused = paused
+		}
+		return len(c.Repos), nil
+	}
+	idx, _, err := c.FindRepoByPath(repoPath)
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "repo not registered:") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	c.Repos[idx].Paused = paused
+	return 1, nil
+}
+
 // SetPaused updates the paused flag for a matching repo (path, name, or basename),
 // or all repos if target is empty.
 func (c *Config) SetPaused(target string, paused bool) (int, error) {
@@ -568,6 +602,12 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func samePathFold(a, b string) bool {
+	ca := filepath.ToSlash(filepath.Clean(a))
+	cb := filepath.ToSlash(filepath.Clean(b))
+	return strings.EqualFold(ca, cb)
 }
 
 func mergeUniqueStrings(base, extra []string) []string {

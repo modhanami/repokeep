@@ -29,7 +29,7 @@ func (s *stubHandler) Status(ctx context.Context) StatusResponse {
 		},
 	}
 }
-func (s *stubHandler) Sync(ctx context.Context, target string) (SyncResponse, error) {
+func (s *stubHandler) Sync(ctx context.Context, req TargetRequest) (SyncResponse, error) {
 	return SyncResponse{
 		Results: []SyncItem{{RepoName: "notes", Report: syncer.SyncReport{State: syncer.StateSynced, Message: "synced"}}},
 	}, nil
@@ -37,7 +37,7 @@ func (s *stubHandler) Sync(ctx context.Context, target string) (SyncResponse, er
 func (s *stubHandler) Reload() (ActionResponse, error) {
 	return ActionResponse{OK: true, Message: "reloaded"}, nil
 }
-func (s *stubHandler) SetPaused(target string, paused bool) (ActionResponse, error) {
+func (s *stubHandler) SetPaused(req TargetRequest, paused bool) (ActionResponse, error) {
 	return ActionResponse{OK: true, Count: 1}, nil
 }
 func (s *stubHandler) Shutdown() {}

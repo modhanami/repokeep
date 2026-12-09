@@ -55,9 +55,10 @@ type StatusResponse struct {
 	Repos            []RepoStatus `json:"repos"`
 }
 
-// TargetRequest targets either a single repo (path/name/basename) or all repos when empty.
+// TargetRequest targets either a single repo (by exact path or target lookup) or all repos when both are empty.
 type TargetRequest struct {
 	Target string `json:"target,omitempty"`
+	Path   string `json:"path,omitempty"`
 }
 
 // SyncItem holds the result of syncing a single repo via POST /sync.

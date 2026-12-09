@@ -112,7 +112,7 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 				OnTogglePauseRepo: func(repoPath string) {
 					for _, r := range d.Repos() {
 						if config.SamePath(r.Path, repoPath) {
-							_, _ = d.SetPaused(repoPath, !r.Paused)
+							_, _ = d.SetPaused(ipc.TargetRequest{Path: r.Path}, !r.Paused)
 							return
 						}
 					}
@@ -122,7 +122,7 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 				},
 				OnTogglePauseAll: func() bool {
 					next := !d.AllPaused()
-					_, _ = d.SetPaused("", next)
+					_, _ = d.SetPaused(ipc.TargetRequest{}, next)
 					return d.AllPaused()
 				},
 				OnToggleAutoStart: func(enable bool) error {
@@ -240,12 +240,18 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 		fmt.Println("repokeep daemon is not running")
 		return nil
 	}
+	var ownsLaunchd bool
+	var defaultCfgPath string
+	if runtime.GOOS == "darwin" {
+		ownsLaunchd = service.OwnsPID(ping.PID)
+		defaultCfgPath, _ = config.DefaultPath()
+	}
 	if _, err := client.Shutdown(ctx); err != nil {
 		return err
 	}
 	// On macOS, unload the loaded launchd job only if it owns this daemon PID/config.
 	if runtime.GOOS == "darwin" {
-		if stopErr := service.StopLoaded(ping.PID, cfgPath); stopErr != nil {
+		if stopErr := service.StopLoaded(ping.PID, cfgPath, defaultCfgPath, ownsLaunchd); stopErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not unload launchd job: %v\n", stopErr)
 		}
 	}

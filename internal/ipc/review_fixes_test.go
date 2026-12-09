@@ -12,14 +12,24 @@ import (
 )
 
 type reviewFakeHandler struct {
-	logger *logging.Logger
+	logger   *logging.Logger
+	lastSync TargetRequest
+	lastPause TargetRequest
+	lastPaused bool
 }
 
 func (f *reviewFakeHandler) Ping() PingResponse                            { return PingResponse{PID: 1} }
 func (f *reviewFakeHandler) Status(context.Context) StatusResponse         { return StatusResponse{} }
-func (f *reviewFakeHandler) Sync(context.Context, string) (SyncResponse, error) { return SyncResponse{}, nil }
-func (f *reviewFakeHandler) Reload() (ActionResponse, error)               { return ActionResponse{OK: true}, nil }
-func (f *reviewFakeHandler) SetPaused(string, bool) (ActionResponse, error) { return ActionResponse{OK: true}, nil }
+func (f *reviewFakeHandler) Sync(_ context.Context, req TargetRequest) (SyncResponse, error) {
+	f.lastSync = req
+	return SyncResponse{}, nil
+}
+func (f *reviewFakeHandler) Reload() (ActionResponse, error) { return ActionResponse{OK: true}, nil }
+func (f *reviewFakeHandler) SetPaused(req TargetRequest, paused bool) (ActionResponse, error) {
+	f.lastPause = req
+	f.lastPaused = paused
+	return ActionResponse{OK: true}, nil
+}
 func (f *reviewFakeHandler) Shutdown()                                     {}
 func (f *reviewFakeHandler) Logger() *logging.Logger                       { return f.logger }
 
@@ -55,6 +65,38 @@ func TestReviewFixesIPC(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("%s invalid JSON status = %d, want 400", path, resp.StatusCode)
 			}
+
+			bothReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://repokeep.local"+path, strings.NewReader(`{"target":"notes","path":"/tmp/b"}`))
+			if err != nil {
+				t.Fatalf("NewRequest both %s: %v", path, err)
+			}
+			bothResp, err := c.httpClient.Do(bothReq)
+			if err != nil {
+				t.Fatalf("Do both %s: %v", path, err)
+			}
+			_ = bothResp.Body.Close()
+			if bothResp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s target+path status = %d, want 400", path, bothResp.StatusCode)
+			}
+		}
+
+		if _, err := c.SyncPath(context.Background(), "/tmp/repo-b"); err != nil {
+			t.Fatalf("SyncPath: %v", err)
+		}
+		if h.lastSync.Path != "/tmp/repo-b" || h.lastSync.Target != "" {
+			t.Fatalf("unexpected lastSync: %+v", h.lastSync)
+		}
+		if _, err := c.PausePath(context.Background(), "/tmp/repo-b"); err != nil {
+			t.Fatalf("PausePath: %v", err)
+		}
+		if h.lastPause.Path != "/tmp/repo-b" || h.lastPause.Target != "" || !h.lastPaused {
+			t.Fatalf("unexpected lastPause (pause): %+v paused=%v", h.lastPause, h.lastPaused)
+		}
+		if _, err := c.ResumePath(context.Background(), "/tmp/repo-b"); err != nil {
+			t.Fatalf("ResumePath: %v", err)
+		}
+		if h.lastPause.Path != "/tmp/repo-b" || h.lastPause.Target != "" || h.lastPaused {
+			t.Fatalf("unexpected lastPause (resume): %+v paused=%v", h.lastPause, h.lastPaused)
 		}
 	})
 

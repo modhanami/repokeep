@@ -310,21 +310,28 @@ func (d *Daemon) Status(ctx context.Context) ipc.StatusResponse {
 	return out
 }
 
-// Sync implements ipc.Handler: runs a serialized sync immediately for target (or all repos).
-func (d *Daemon) Sync(ctx context.Context, target string) (ipc.SyncResponse, error) {
+// Sync implements ipc.Handler: runs a serialized sync immediately for req (or all repos).
+func (d *Daemon) Sync(ctx context.Context, req ipc.TargetRequest) (ipc.SyncResponse, error) {
 	d.mu.Lock()
 	cfg := d.cfg
 	d.mu.Unlock()
 
 	var selected []config.RepoConfig
-	if strings.TrimSpace(target) == "" {
-		selected = cfg.Repos
-	} else {
-		_, repo, err := cfg.FindRepo(target)
+	switch {
+	case strings.TrimSpace(req.Path) != "":
+		_, repo, err := cfg.FindRepoByPath(req.Path)
 		if err != nil {
 			return ipc.SyncResponse{}, err
 		}
 		selected = []config.RepoConfig{*repo}
+	case strings.TrimSpace(req.Target) != "":
+		_, repo, err := cfg.FindRepo(req.Target)
+		if err != nil {
+			return ipc.SyncResponse{}, err
+		}
+		selected = []config.RepoConfig{*repo}
+	default:
+		selected = cfg.Repos
 	}
 
 	res := ipc.SyncResponse{Results: make([]ipc.SyncItem, 0, len(selected))}
@@ -366,13 +373,21 @@ func (d *Daemon) Reload() (ipc.ActionResponse, error) {
 }
 
 // SetPaused implements ipc.Handler: updates config.toml paused state and reconciles live workers.
-func (d *Daemon) SetPaused(target string, paused bool) (ipc.ActionResponse, error) {
+func (d *Daemon) SetPaused(req ipc.TargetRequest, paused bool) (ipc.ActionResponse, error) {
 	d.cfgMu.Lock()
 	defer d.cfgMu.Unlock()
 
 	var count int
 	cfg, err := config.Update(d.cfgPath, func(c *config.Config) error {
-		n, err := c.SetPaused(target, paused)
+		var (
+			n   int
+			err error
+		)
+		if strings.TrimSpace(req.Path) != "" {
+			n, err = c.SetPausedByPath(req.Path, paused)
+		} else {
+			n, err = c.SetPaused(req.Target, paused)
+		}
 		if err != nil {
 			return err
 		}

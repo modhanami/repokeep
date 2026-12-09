@@ -188,9 +188,23 @@ func isLaunchdJobLoaded(domain string) (bool, error) {
 	return false, fmt.Errorf("check launchd job status: %w (%s)", err, strings.TrimSpace(string(out)))
 }
 
+// OwnsPID reports whether the currently loaded launchd job holds targetPID.
+func OwnsPID(targetPID int) bool {
+	if targetPID <= 0 {
+		return false
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	out, err := exec.Command("launchctl", "print", domain+"/"+ServiceLabel).CombinedOutput()
+	if err != nil {
+		return false
+	}
+	info := parseLaunchctlPrint(string(out))
+	return info.pid == targetPID
+}
+
 // StopLoaded unloads the current-session launchd job only when it belongs to the
-// specified daemon PID or configPath (so stopping a different config leaves other jobs untouched).
-func StopLoaded(targetPID int, configPath string) error {
+// specified daemon PID/configPath (including legacy KeepAlive restarts or pre-shutdown confirmation).
+func StopLoaded(targetPID int, configPath, defaultConfigPath string, preConfirmed bool) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	out, err := exec.Command("launchctl", "print", domain+"/"+ServiceLabel).CombinedOutput()
 	if err != nil {
@@ -203,7 +217,7 @@ func StopLoaded(targetPID int, configPath string) error {
 		}
 		return fmt.Errorf("check launchd job status: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if !launchdJobMatchesTarget(string(out), targetPID, configPath) {
+	if !launchdJobMatchesTarget(string(out), targetPID, configPath, defaultConfigPath, preConfirmed) {
 		return nil
 	}
 	bootOut, bootErr := exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).CombinedOutput()
@@ -217,22 +231,6 @@ func StopLoaded(targetPID int, configPath string) error {
 		}
 	}
 	return fmt.Errorf("stop launchd job: %w (%s)", bootErr, strings.TrimSpace(string(bootOut)))
-}
-
-func launchdJobMatchesTarget(printOut string, targetPID int, configPath string) bool {
-	if targetPID > 0 {
-		pidNeedle := fmt.Sprintf("pid = %d", targetPID)
-		for _, line := range strings.Split(printOut, "\n") {
-			if strings.TrimSpace(line) == pidNeedle {
-				return true
-			}
-		}
-		return false
-	}
-	if strings.TrimSpace(configPath) != "" {
-		return strings.Contains(printOut, configPath)
-	}
-	return true
 }
 
 // Uninstall unloads and removes the macOS LaunchAgent plist.
