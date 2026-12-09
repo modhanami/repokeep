@@ -687,6 +687,9 @@ func (d *Daemon) runSyncForRepo(ctx context.Context, owner *repoWorker, repo con
 	} else if rep.CommittedFiles > 0 || rep.Pulled || rep.Pushed || rep.ConflictBranch != "" || len(rep.SkippedOversized) > 0 {
 		d.logInfo(name, "%s (committed=%d pulled=%t pushed=%t)", rep.Message, rep.CommittedFiles, rep.Pulled, rep.Pushed)
 	}
+	for _, w := range rep.Warnings {
+		d.logWarn(name, "warning: %s", w)
+	}
 
 	d.maybeNotify(repo, rep, err)
 	return rep, err

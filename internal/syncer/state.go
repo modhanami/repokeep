@@ -25,6 +25,7 @@ type pendingConflictCleanup struct {
 	LegacyFetchDestID string `json:"legacy_fetch_dest_id,omitempty"`
 	BranchSHA         string `json:"branch_sha,omitempty"`
 	PinnedRef         string `json:"pinned_ref,omitempty"`
+	RemoteDeleted     bool   `json:"remote_deleted,omitempty"`
 }
 
 func (c *pendingConflictCleanup) matches(other pendingConflictCleanup) bool {
@@ -102,6 +103,7 @@ func (s *pendingSyncState) UnmarshalJSON(data []byte) error {
 				RemoteURL         string `json:"remote_url,omitempty"`
 				BranchSHA         string `json:"branch_sha,omitempty"`
 				PinnedRef         string `json:"pinned_ref,omitempty"`
+				RemoteDeleted     bool   `json:"remote_deleted,omitempty"`
 			}
 			var obj pendingConflictCleanupWire
 			if err := json.Unmarshal(trimmed, &obj); err != nil {
@@ -118,6 +120,7 @@ func (s *pendingSyncState) UnmarshalJSON(data []byte) error {
 				LegacyFetchDestID: legacyID,
 				BranchSHA:         obj.BranchSHA,
 				PinnedRef:         obj.PinnedRef,
+				RemoteDeleted:     obj.RemoteDeleted,
 			}
 		}
 	}

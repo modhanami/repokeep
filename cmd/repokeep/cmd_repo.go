@@ -465,6 +465,9 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 							fmt.Printf("  hooks:      %s\n", strings.Join(rep.HooksRun, ", "))
 						}
 					}
+					for _, w := range rep.Warnings {
+						fmt.Printf("  warning:    %s\n", w)
+					}
 					if item.Error != "" {
 						fmt.Fprintf(os.Stderr, "  detail: %s\n", item.Error)
 					}

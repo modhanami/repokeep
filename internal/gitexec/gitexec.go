@@ -647,6 +647,31 @@ func (r *Runner) FetchToRef(ctx context.Context, dir, remote, branch, destRef st
 	return r.Run(ctx, dir, r.NetworkTimeout, "fetch", remote, refSpec1, refSpec2)
 }
 
+// FetchRefFromURL fetches srcRef directly from remoteURL into destRef without mutating FETCH_HEAD or tags.
+func (r *Runner) FetchRefFromURL(ctx context.Context, dir, remoteURL, srcRef, destRef, uploadPack string) (Result, error) {
+	args := []string{"fetch", "--no-tags", "--no-write-fetch-head"}
+	if up := strings.TrimSpace(uploadPack); up != "" {
+		args = append(args, "--upload-pack="+up)
+	}
+	args = append(args, remoteURL, "+"+srcRef+":"+destRef)
+	return r.Run(ctx, dir, r.NetworkTimeout, args...)
+}
+
+// HasCommit reports whether sha exists locally as a commit object.
+func (r *Runner) HasCommit(ctx context.Context, dir, sha string) (bool, error) {
+	if strings.TrimSpace(sha) == "" {
+		return false, nil
+	}
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "cat-file", "-e", sha+"^{commit}")
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() == nil && (res.ExitCode == 1 || res.ExitCode == 128) {
+		return false, nil
+	}
+	return false, err
+}
+
 // DeleteRef deletes a local git ref if present.
 func (r *Runner) DeleteRef(ctx context.Context, dir, ref string) error {
 	_, err := r.Run(ctx, dir, r.LocalTimeout, "update-ref", "-d", ref)
@@ -687,32 +712,6 @@ func (r *Runner) MergeBaseForkPoint(ctx context.Context, dir, trackingRef, headR
 	return "", false, err
 }
 
-// CherryEntry represents one commit reported by git cherry ("+" unapplied, "-" integrated).
-type CherryEntry struct {
-	Symbol string
-	SHA    string
-}
-
-// Cherry runs `git cherry <upstream> <head> [limit]` to detect patches already applied upstream.
-func (r *Runner) Cherry(ctx context.Context, dir, upstream, head, limit string) ([]CherryEntry, error) {
-	args := []string{"cherry", upstream, head}
-	if strings.TrimSpace(limit) != "" {
-		args = append(args, limit)
-	}
-	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
-	if err != nil {
-		return nil, err
-	}
-	var out []CherryEntry
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && (fields[0] == "+" || fields[0] == "-") {
-			out = append(out, CherryEntry{Symbol: fields[0], SHA: fields[1]})
-		}
-	}
-	return out, nil
-}
-
 // RebaseOnto replays commits after upstreamRev onto ontoRev without fetching.
 func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", "--onto", ontoRev, upstreamRev)
@@ -721,43 +720,6 @@ func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev strin
 // Rebase runs `git rebase <upstream>` locally without fetching.
 func (r *Runner) Rebase(ctx context.Context, dir, upstream string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", upstream)
-}
-
-// CheckoutDetached switches HEAD directly to a detached commit without modifying branch refs.
-func (r *Runner) CheckoutDetached(ctx context.Context, dir, rev string) error {
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "checkout", "--detach", rev)
-	return err
-}
-
-// CherryPick replays the listed commits onto the current HEAD.
-func (r *Runner) CherryPick(ctx context.Context, dir string, commits ...string) (Result, error) {
-	if len(commits) == 0 {
-		return Result{}, nil
-	}
-	args := append([]string{"cherry-pick"}, commits...)
-	return r.Run(ctx, dir, r.LocalTimeout, args...)
-}
-
-// CherryPickAbort aborts an in-progress cherry-pick or sequencer operation.
-func (r *Runner) CherryPickAbort(ctx context.Context, dir string) error {
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "cherry-pick", "--abort")
-	return err
-}
-
-// CheckoutBranch checks out an existing local branch.
-func (r *Runner) CheckoutBranch(ctx context.Context, dir, branch string) error {
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "checkout", branch)
-	return err
-}
-
-// UpdateRef atomically updates refName to newSHA, optionally requiring current value oldSHA.
-func (r *Runner) UpdateRef(ctx context.Context, dir, refName, newSHA, oldSHA string) error {
-	args := []string{"update-ref", refName, newSHA}
-	if oldSHA != "" {
-		args = append(args, oldSHA)
-	}
-	_, err := r.Run(ctx, dir, r.LocalTimeout, args...)
-	return err
 }
 
 // InitUnbornBranch creates branch at targetRev only if refs/heads/<branch> does not yet exist.
@@ -831,33 +793,39 @@ func (r *Runner) RemotePushURLs(ctx context.Context, dir, remote string) ([]stri
 	return urls, nil
 }
 
-func isSCPStyleRemote(raw string) bool {
+// splitSCPAuthority splits Git SCP-style remotes ([user@]host:path) into authority and path.
+// It follows Git's rule: a leading slash/dot/tilde or path separator before the host colon indicates a local path.
+func splitSCPAuthority(raw string) (string, string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.Contains(s, "://") {
-		return false
+		return "", "", false
 	}
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
-		return false
+		return "", "", false
 	}
 	if len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
-		return false
+		return "", "", false
 	}
-	if at := strings.IndexByte(s, '@'); at != -1 {
-		if strings.ContainsAny(s[:at], `/\`) {
-			return false
+	bracketStart := strings.IndexByte(s, '[')
+	if bracketStart != -1 && !strings.ContainsAny(s[:bracketStart], `/\:`) {
+		if bracketEndRel := strings.IndexByte(s[bracketStart:], ']'); bracketEndRel > 0 {
+			closeIdx := bracketStart + bracketEndRel
+			if closeIdx+1 < len(s) && s[closeIdx+1] == ':' && closeIdx+2 < len(s) {
+				return s[:closeIdx+1], s[closeIdx+2:], true
+			}
 		}
-		rest := s[at+1:]
-		hostColon := strings.IndexByte(rest, ':')
-		if hostColon <= 0 {
-			return false
-		}
-		return !strings.ContainsAny(rest[:hostColon], `/\`)
+		return "", "", false
 	}
 	colon := strings.IndexByte(s, ':')
-	if colon <= 0 {
-		return false
+	if colon <= 0 || colon+1 >= len(s) || strings.ContainsAny(s[:colon], `/\`) {
+		return "", "", false
 	}
-	return !strings.ContainsAny(s[:colon], `/\`)
+	return s[:colon], s[colon+1:], true
+}
+
+func isSCPStyleRemote(raw string) bool {
+	_, _, ok := splitSCPAuthority(raw)
+	return ok
 }
 
 // IsSSHRemoteURL reports whether rawURL uses an SSH scheme or SCP-style remote syntax.
@@ -884,6 +852,29 @@ func IsHTTPOrHTTPSRemoteURL(rawURL string) bool {
 		return false
 	}
 	return strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")
+}
+
+// IsUnambiguousLocalRemote reports whether rawURL identifies an unambiguous local filesystem repository
+// whose normalized identity matches across legacy v1 and current v2 normalizations.
+func IsUnambiguousLocalRemote(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		return err == nil && strings.EqualFold(parsed.Scheme, "file") && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == ""
+	}
+	if !filepath.IsAbs(trimmed) || isSCPStyleRemote(trimmed) {
+		return false
+	}
+	isWinDrive := len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z'))
+	if !isWinDrive {
+		if at := strings.IndexByte(trimmed, '@'); at != -1 && strings.IndexByte(trimmed[:at], ':') != -1 {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeDestinationURL(rawURL string, keepSSHUser bool) string {
@@ -914,13 +905,7 @@ func normalizeDestinationURL(rawURL string, keepSSHUser bool) string {
 		}
 		return sanitized
 	}
-	if keepSSHUser && isSCPStyleRemote(sanitized) {
-		if at := strings.IndexByte(sanitized, '@'); at != -1 {
-			if pwdColon := strings.IndexByte(sanitized[:at], ':'); pwdColon != -1 {
-				sanitized = sanitized[:pwdColon] + sanitized[at:]
-			}
-		}
-	}
+	// Preserve colons and '@' in SCP-style host/path forms and local filesystem paths verbatim.
 	return sanitized
 }
 
