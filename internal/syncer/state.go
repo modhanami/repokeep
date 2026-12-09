@@ -47,6 +47,10 @@ func (c *pendingConflictCleanup) isLegacyV1ForBranch(branch string) bool {
 	return c != nil && c.Branch == branch && strings.HasPrefix(c.PushDestID, "sha256:")
 }
 
+func (c *pendingConflictCleanup) isLegacyV2ForBranch(branch string) bool {
+	return c != nil && c.Branch == branch && strings.HasPrefix(c.PushDestID, "v2:sha256:")
+}
+
 func (c *pendingConflictCleanup) equalsExact(other pendingConflictCleanup) bool {
 	return c != nil && *c == other
 }

@@ -1101,7 +1101,15 @@ func (s *Syncer) applyRebase(ctx context.Context, repo config.RepoConfig, target
 
 	var rErr error
 	if replayBase != "" {
-		_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, replayBase)
+		dropSHAs, dropErr := s.findConfirmedIntegratedCommits(ctx, repo.Path, targetHead, replayBase, mb)
+		if dropErr != nil {
+			return rebaseRefusedOrCanceled, dropErr
+		}
+		if len(dropSHAs) > 0 {
+			_, rErr = s.Git.RebaseOntoDropping(ctx, repo.Path, targetHead, replayBase, dropSHAs)
+		} else {
+			_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, replayBase)
+		}
 	} else {
 		_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
 	}
@@ -1130,6 +1138,75 @@ func (s *Syncer) applyRebase(ctx context.Context, repo config.RepoConfig, target
 		return rebaseDirtyInProgress, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", rErr, abortErr)
 	}
 	return rebaseConflictAborted, rErr
+}
+
+func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, targetHead, replayBase, mergeBase string) ([]string, error) {
+	if replayBase == "" {
+		return nil, nil
+	}
+	entries, err := s.Git.Cherry(ctx, repoDir, targetHead, "HEAD", replayBase)
+	if err != nil {
+		return nil, fmt.Errorf("inspect integrated patches via git cherry: %w", err)
+	}
+	var candidates []string
+	for _, e := range entries {
+		if e.Symbol == "-" {
+			candidates = append(candidates, e.SHA)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	upstreamIDs, err := s.Git.UpstreamPatchIDs(ctx, repoDir, mergeBase, targetHead)
+	if err != nil {
+		return nil, fmt.Errorf("compute upstream patch-ids: %w", err)
+	}
+	var dropSHAs []string
+	for _, sha := range candidates {
+		if _, pErr := s.Git.RevParse(ctx, repoDir, sha+"^"); pErr != nil {
+			continue
+		}
+		fwdID, err := s.Git.CommitPatchID(ctx, repoDir, sha, false)
+		if err != nil {
+			return nil, fmt.Errorf("compute patch-id for %s: %w", sha, err)
+		}
+		if fwdID == "" {
+			continue
+		}
+		revID, err := s.Git.CommitPatchID(ctx, repoDir, sha, true)
+		if err != nil {
+			return nil, fmt.Errorf("compute reverse patch-id for %s: %w", sha, err)
+		}
+		lastFwd := -1
+		lastRev := -1
+		for idx, id := range upstreamIDs {
+			if id == fwdID {
+				lastFwd = idx
+			}
+			if revID != "" && id == revID {
+				lastRev = idx
+			}
+		}
+		if lastFwd == -1 || (revID != "" && lastRev > lastFwd) {
+			continue
+		}
+		paths, err := s.Git.CommitTouchedPaths(ctx, repoDir, sha)
+		if err != nil {
+			return nil, fmt.Errorf("list touched paths for %s: %w", sha, err)
+		}
+		if len(paths) == 0 {
+			continue
+		}
+		sameAsParent, err := s.Git.DiffPathsEqual(ctx, repoDir, sha+"^", targetHead, paths)
+		if err != nil {
+			return nil, fmt.Errorf("compare touched paths against target for %s: %w", sha, err)
+		}
+		if sameAsParent {
+			continue
+		}
+		dropSHAs = append(dropSHAs, sha)
+	}
+	return dropSHAs, nil
 }
 
 func (s *Syncer) reconcilePullAttempt(ctx context.Context, repoDir, gitDir string, pending *pendingSyncState, attemptID, fromHead, targetHead string, wantPostPull bool) error {

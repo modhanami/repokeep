@@ -466,7 +466,9 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 						}
 					}
 					for _, w := range rep.Warnings {
-						fmt.Printf("  warning:    %s\n", w)
+						if _, err := fmt.Printf("  warning:    %s\n", w); err != nil {
+							return err
+						}
 					}
 					if item.Error != "" {
 						fmt.Fprintf(os.Stderr, "  detail: %s\n", item.Error)

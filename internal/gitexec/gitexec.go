@@ -375,6 +375,19 @@ func (r *Runner) DeleteRemoteBranchIfMatchAtURL(ctx context.Context, dir, pushUR
 	return r.Run(ctx, dir, r.NetworkTimeout, args...)
 }
 
+// DeleteRemoteBranchIfAbsentAtURL probes genuine absence on pushURL using an empty expected lease.
+// It succeeds (or reports remote ref does not exist) only when the server confirms the ref is absent,
+// rejecting hidden refs and existing refs cleanly.
+func (r *Runner) DeleteRemoteBranchIfAbsentAtURL(ctx context.Context, dir, pushURL, branch, receivePack string) (Result, error) {
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:", branch)
+	args := []string{"push", lease}
+	if rp := strings.TrimSpace(receivePack); rp != "" {
+		args = append(args, "--receive-pack="+rp)
+	}
+	args = append(args, pushURL, ":refs/heads/"+branch)
+	return r.Run(ctx, dir, r.NetworkTimeout, args...)
+}
+
 // PushRefToURL pushes refSpec directly to pushURL.
 func (r *Runner) PushRefToURL(ctx context.Context, dir, pushURL, refSpec, receivePack string) (Result, error) {
 	args := []string{"push"}
@@ -712,9 +725,209 @@ func (r *Runner) MergeBaseForkPoint(ctx context.Context, dir, trackingRef, headR
 	return "", false, err
 }
 
+// HasCommitWithTree reports whether tipRef's commit history contains any commit whose tree matches expectedTreeSHA.
+func (r *Runner) HasCommitWithTree(ctx context.Context, dir, tipRef, expectedTreeSHA string) (bool, error) {
+	want := strings.TrimSpace(expectedTreeSHA)
+	if want == "" {
+		return false, nil
+	}
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "log", "--format=%T", tipRef)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CherryEntry represents one commit reported by git cherry ("+" unapplied, "-" integrated).
+type CherryEntry struct {
+	Symbol string
+	SHA    string
+}
+
+// Cherry runs `git cherry <upstream> <head> [limit]` to detect patches already applied upstream.
+func (r *Runner) Cherry(ctx context.Context, dir, upstream, head, limit string) ([]CherryEntry, error) {
+	args := []string{"cherry", upstream, head}
+	if strings.TrimSpace(limit) != "" {
+		args = append(args, limit)
+	}
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []CherryEntry
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[0] == "+" || fields[0] == "-") {
+			out = append(out, CherryEntry{Symbol: fields[0], SHA: fields[1]})
+		}
+	}
+	return out, nil
+}
+
+func (r *Runner) patchIDsFromDiff(ctx context.Context, dir string, diffBytes []byte) ([]string, error) {
+	if len(bytes.TrimSpace(diffBytes)) == 0 {
+		return nil, nil
+	}
+	pidRes, err := r.runWithEnv(ctx, dir, r.LocalTimeout, nil, diffBytes, "patch-id", "--stable")
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, line := range strings.Split(pidRes.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 1 {
+			ids = append(ids, fields[0])
+		}
+	}
+	return ids, nil
+}
+
+// CommitPatchID returns the stable patch-id of commitSHA (or its inverse patch when reverse is true).
+func (r *Runner) CommitPatchID(ctx context.Context, dir, commitSHA string, reverse bool) (string, error) {
+	args := []string{"diff", "--binary"}
+	if reverse {
+		args = append(args, "-R")
+	}
+	args = append(args, commitSHA+"^", commitSHA)
+	diffRes, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	if err != nil {
+		return "", err
+	}
+	ids, err := r.patchIDsFromDiff(ctx, dir, []byte(diffRes.Stdout))
+	if err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	return ids[0], nil
+}
+
+// UpstreamPatchIDs returns stable patch-ids in chronological order for non-merge commits in baseRev..tipRev.
+func (r *Runner) UpstreamPatchIDs(ctx context.Context, dir, baseRev, tipRev string) ([]string, error) {
+	revRange := tipRev
+	if strings.TrimSpace(baseRev) != "" {
+		revRange = baseRev + ".." + tipRev
+	}
+	logRes, err := r.Run(ctx, dir, r.LocalTimeout, "log", "-p", "--binary", "--reverse", "--no-merges", revRange)
+	if err != nil {
+		return nil, err
+	}
+	return r.patchIDsFromDiff(ctx, dir, []byte(logRes.Stdout))
+}
+
+// CommitTouchedPaths returns the list of file paths modified by non-root commitSHA.
+func (r *Runner) CommitTouchedPaths(ctx context.Context, dir, commitSHA string) ([]string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commitSHA+"^", commitSHA)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, p := range strings.Split(res.Stdout, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// DiffPathsEqual reports whether revA and revB have identical contents across all listed paths.
+func (r *Runner) DiffPathsEqual(ctx context.Context, dir, revA, revB string, paths []string) (bool, error) {
+	if len(paths) == 0 {
+		return true, nil
+	}
+	args := []string{"diff", "--quiet", revA, revB, "--"}
+	args = append(args, paths...)
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	if err == nil {
+		return true, nil
+	}
+	if res.ExitCode == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+func isValidHexSHA(s string) bool {
+	if len(s) < 7 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // RebaseOnto replays commits after upstreamRev onto ontoRev without fetching.
 func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", "--onto", ontoRev, upstreamRev)
+}
+
+// RebaseOntoDropping runs native interactive rebase --onto while turning confirmed integrated dropSHAs into drop lines.
+func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamRev string, dropSHAs []string) (Result, error) {
+	if len(dropSHAs) == 0 {
+		return r.RebaseOnto(ctx, dir, ontoRev, upstreamRev)
+	}
+	var normalized []string
+	for _, raw := range dropSHAs {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if !isValidHexSHA(s) {
+			return Result{}, fmt.Errorf("invalid commit SHA %q for rebase drop", raw)
+		}
+		normalized = append(normalized, s)
+	}
+	seqFile, err := os.CreateTemp("", "repokeep-seq-*.sh")
+	if err != nil {
+		return Result{}, fmt.Errorf("create rebase sequence script: %w", err)
+	}
+	seqPath := seqFile.Name()
+	defer os.Remove(seqPath)
+
+	dropList := strings.Join(normalized, " ")
+	script := "#!/bin/sh\n" +
+		"f=\"$1\"\n" +
+		"tmp=\"${f}.tmp\"\n" +
+		": > \"$tmp\" || exit 1\n" +
+		"while IFS= read -r line || [ -n \"$line\" ]; do\n" +
+		"  drop=0\n" +
+		"  case \"$line\" in\n" +
+		"    \"pick \"*)\n" +
+		"      set -- $line\n" +
+		"      sha=$(printf '%s' \"$2\" | tr '[:upper:]' '[:lower:]')\n" +
+		"      if [ \"${#sha}\" -ge 7 ]; then\n" +
+		"        for full in " + dropList + "; do\n" +
+		"          case \"$full\" in\n" +
+		"            \"$sha\"*) drop=1; break ;;\n" +
+		"          esac\n" +
+		"        done\n" +
+		"      fi\n" +
+		"      ;;\n" +
+		"  esac\n" +
+		"  if [ \"$drop\" -eq 1 ]; then\n" +
+		"    printf 'drop %s\\n' \"${line#pick }\" >> \"$tmp\" || exit 1\n" +
+		"  else\n" +
+		"    printf '%s\\n' \"$line\" >> \"$tmp\" || exit 1\n" +
+		"  fi\n" +
+		"done < \"$f\"\n" +
+		"mv \"$tmp\" \"$f\"\n"
+	if _, err := seqFile.WriteString(script); err != nil {
+		_ = seqFile.Close()
+		return Result{}, fmt.Errorf("write rebase sequence script: %w", err)
+	}
+	if err := seqFile.Close(); err != nil {
+		return Result{}, fmt.Errorf("close rebase sequence script: %w", err)
+	}
+	escapedPath := strings.ReplaceAll(filepath.ToSlash(seqPath), "'", `'\''`)
+	editorCmd := fmt.Sprintf("sh '%s'", escapedPath)
+	return r.Run(ctx, dir, r.LocalTimeout, "-c", "sequence.editor="+editorCmd, "rebase", "-i", "--onto", ontoRev, upstreamRev)
 }
 
 // Rebase runs `git rebase <upstream>` locally without fetching.
@@ -823,9 +1036,14 @@ func splitSCPAuthority(raw string) (string, string, bool) {
 	return s[:colon], s[colon+1:], true
 }
 
-func isSCPStyleRemote(raw string) bool {
+// IsSCPStyleRemote reports whether raw uses Git's SCP-style remote syntax ([user@]host:path).
+func IsSCPStyleRemote(raw string) bool {
 	_, _, ok := splitSCPAuthority(raw)
 	return ok
+}
+
+func isSCPStyleRemote(raw string) bool {
+	return IsSCPStyleRemote(raw)
 }
 
 // IsSSHRemoteURL reports whether rawURL uses an SSH scheme or SCP-style remote syntax.
@@ -912,6 +1130,13 @@ func normalizeDestinationURL(rawURL string, keepSSHUser bool) string {
 // RemoteDestinationID returns a versioned credential-free SHA-256 identifier for a Git remote URL.
 // It strips HTTP/HTTPS userinfo/query/fragment and SSH passwords while keeping SSH usernames.
 func RemoteDestinationID(rawURL string) string {
+	sanitized := normalizeDestinationURL(rawURL, true)
+	sum := sha256.Sum256([]byte(sanitized))
+	return "v3:sha256:" + hex.EncodeToString(sum[:])
+}
+
+// RemoteDestinationIDLegacyV2 returns the Round 6 v2 destination identifier for non-SCP remotes.
+func RemoteDestinationIDLegacyV2(rawURL string) string {
 	sanitized := normalizeDestinationURL(rawURL, true)
 	sum := sha256.Sum256([]byte(sanitized))
 	return "v2:sha256:" + hex.EncodeToString(sum[:])

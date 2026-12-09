@@ -578,7 +578,20 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if err != nil || rep.ConflictBranch == "" {
 			t.Fatalf("expected conflict branch, got rep=%+v err=%v", rep, err)
 		}
-		// Advance pinned branch after conflict so replaying local-old would clobber newer remote work.
+		// Simulate a prior published conflict resolution so the resolved tree is in origin/main history,
+		// then advance pinned branch further with newer-main.
+		if err := r.CheckoutTree(ctx, cloneB, rep.ConflictBranch); err != nil {
+			t.Fatalf("checkout conflict tree: %v", err)
+		}
+		if err := r.Commit(ctx, cloneB, "resolve(conflict): prior publish"); err != nil {
+			t.Fatalf("commit conflict resolution: %v", err)
+		}
+		if _, err := r.Push(ctx, cloneB, repoB.Remote, repoB.Branch); err != nil {
+			t.Fatalf("push conflict resolution: %v", err)
+		}
+		if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+			t.Fatalf("sync A pull resolution: %v", err)
+		}
 		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("newer-main\n"), 0o644); err != nil {
 			t.Fatalf("write newer-main: %v", err)
 		}
@@ -847,8 +860,8 @@ func TestReviewFixesSyncer(t *testing.T) {
 			}
 			idA := gitexec.RemoteDestinationID(pair[0])
 			idB := gitexec.RemoteDestinationID(pair[1])
-			if !strings.HasPrefix(idA, "v2:sha256:") {
-				t.Fatalf("expected v2:sha256 prefix, got %q", idA)
+			if !strings.HasPrefix(idA, "v3:sha256:") {
+				t.Fatalf("expected v3:sha256 prefix, got %q", idA)
 			}
 			if idA == idB {
 				t.Fatalf("local path colon stripped: %q matched %q", pair[0], pair[1])
@@ -909,11 +922,30 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err == nil {
 			t.Fatal("expected legacy v1 SSH cleanup record to be refused")
 		}
+		// Legacy v2 SCP cleanup record must also be refused before replay.
+		scpPushURL := "mirror:dir@sub:repo.git"
+		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "remote", "set-url", "--push", "origin", scpPushURL); err != nil {
+			t.Fatalf("set scp push url: %v", err)
+		}
+		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
+			st.PendingDeleteConflict = &pendingConflictCleanup{
+				Branch:     conflictBranch,
+				Remote:     "origin",
+				PushDestID: gitexec.RemoteDestinationIDLegacyV2("mirror@sub:repo.git"),
+				BranchSHA:  conflictSHA,
+				PinnedRef:  "main",
+			}
+		}); err != nil {
+			t.Fatalf("seed legacy v2 scp state: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err == nil {
+			t.Fatal("expected legacy v2 SCP cleanup record to be refused")
+		}
 		if exists, err := r.LocalBranchExists(ctx, cloneB, conflictBranch); err != nil || !exists {
 			t.Fatalf("expected local conflict backup preserved (exists=%v err=%v)", exists, err)
 		}
 
-		// Unambiguous local bare remote v1 (sha256:...) record recovers and cleans up without replaying old tree.
+		// Local v1 record with replacement branch history (resolved tree absent) must be refused and keep backup.
 		if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "remote", "set-url", "--push", "origin", bareDir); err != nil {
 			t.Fatalf("restore bare push url: %v", err)
 		}
@@ -933,6 +965,27 @@ func TestReviewFixesSyncer(t *testing.T) {
 		if _, err := r.Push(ctx, cloneB, "origin", conflictBranch); err != nil {
 			t.Fatalf("push local conflict branch: %v", err)
 		}
+		if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "checkout", "--orphan", "replacement"); err != nil {
+			t.Fatalf("create orphan replacement: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("replaced\n"), 0o644); err != nil {
+			t.Fatalf("write replaced: %v", err)
+		}
+		if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+			t.Fatalf("stage replaced: %v", err)
+		}
+		if err := r.Commit(ctx, cloneA, "replacement root"); err != nil {
+			t.Fatalf("commit replacement: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "replacement:main"); err != nil {
+			t.Fatalf("force-push replacement: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "fetch", "origin", "main"); err != nil {
+			t.Fatalf("fetch replacement: %v", err)
+		}
+		if err := r.ResetHard(ctx, cloneB, "origin/main"); err != nil {
+			t.Fatalf("reset cloneB to replacement: %v", err)
+		}
 		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
 			st.PendingDeleteConflict = &pendingConflictCleanup{
 				Branch:     conflictBranch,
@@ -942,7 +995,24 @@ func TestReviewFixesSyncer(t *testing.T) {
 				PinnedRef:  "main",
 			}
 		}); err != nil {
-			t.Fatalf("seed legacy v1 local state: %v", err)
+			t.Fatalf("seed replacement v1 state: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err == nil {
+			t.Fatal("expected replacement branch without conflict tree in lineage to refuse v1 cleanup")
+		}
+
+		// Now restore published lineage containing the conflict tree -> local bare v1 migration completes cleanly.
+		if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "checkout", "main"); err != nil {
+			t.Fatalf("checkout main on cloneA: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main:main"); err != nil {
+			t.Fatalf("restore origin/main: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "fetch", "origin", "main"); err != nil {
+			t.Fatalf("fetch restored origin/main: %v", err)
+		}
+		if err := r.ResetHard(ctx, cloneB, "origin/main"); err != nil {
+			t.Fatalf("reset cloneB to restored main: %v", err)
 		}
 		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err != nil {
 			t.Fatalf("expected unambiguous local bare v1 migration to finish cleanup: %v", err)
@@ -1033,22 +1103,12 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("unset uploadpack.hideRefs: %v", err)
 		}
 
-		// Delete remote branch out-of-band and mark RemoteDeleted: true to verify local-delete retry completes cleanly.
+		// Genuine out-of-band remote deletion with RemoteDeleted==false recovers via absence-conditioned lease probe.
 		if err := r.DeleteRef(ctx, bareDir, "refs/heads/"+conflictBranch); err != nil {
 			t.Fatalf("delete bare conflict ref: %v", err)
 		}
-		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err == nil {
-			t.Fatal("expected stale delete rejection when RemoteDeleted is false")
-		}
-		if _, err := updatePendingState(ctx, gitDirB, func(st *pendingSyncState) {
-			if st.PendingDeleteConflict != nil {
-				st.PendingDeleteConflict.RemoteDeleted = true
-			}
-		}); err != nil {
-			t.Fatalf("mark RemoteDeleted=true: %v", err)
-		}
 		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err != nil {
-			t.Fatalf("expected RemoteDeleted=true retry to finish local cleanup: %v", err)
+			t.Fatalf("expected absence-conditioned lease retry to complete when remote branch is genuinely gone: %v", err)
 		}
 		if exists, err := r.LocalBranchExists(ctx, cloneB, conflictBranch); err != nil || exists {
 			t.Fatalf("expected local conflict branch deleted (exists=%v err=%v)", exists, err)
@@ -1208,6 +1268,98 @@ func TestReviewFixesSyncer(t *testing.T) {
 
 		t.Run("SingleIntegrated", func(t *testing.T) { runCase(t, false) })
 		t.Run("MixedIntegratedAndNew", func(t *testing.T) { runCase(t, true) })
+
+		t.Run("IntegratedThenEdited", func(t *testing.T) {
+			_, cloneA, cloneB, r := setupTwoClones(t)
+			sA := New(r)
+			sB := New(r)
+			cfg := config.DefaultConfig()
+			repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+			repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("v0\n"), 0o644); err != nil {
+				t.Fatalf("write doc v0: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A0: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A (B): %v", err)
+			}
+			if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+				t.Fatalf("sync B (B): %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneB, "doc.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write local doc v1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "doc.txt"); err != nil {
+				t.Fatalf("stage doc v1: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1"); err != nil {
+				t.Fatalf("commit L1: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneB, "l2.txt"), []byte("L2\n"), 0o644); err != nil {
+				t.Fatalf("write l2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "l2.txt"); err != nil {
+				t.Fatalf("stage l2: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L2"); err != nil {
+				t.Fatalf("commit L2: %v", err)
+			}
+
+			// Upstream rewrites B -> L1' (doc=v1) -> E (doc=v2).
+			if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+				t.Fatalf("reset cloneA to A: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write upstream doc v1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+				t.Fatalf("stage upstream doc v1: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream L1 prime"); err != nil {
+				t.Fatalf("commit L1': %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("v2\n"), 0o644); err != nil {
+				t.Fatalf("write upstream doc v2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+				t.Fatalf("stage upstream doc v2: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream edit E"); err != nil {
+				t.Fatalf("commit E: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+				t.Fatalf("force push E: %v", err)
+			}
+			headE, err := r.RevParseHead(ctx, cloneA)
+			if err != nil {
+				t.Fatalf("RevParseHead E: %v", err)
+			}
+
+			rep, err := sB.SyncOnce(ctx, repoB, cfg)
+			if err != nil || rep.State != StateSynced || rep.ConflictBranch != "" {
+				t.Fatalf("SyncOnce failed on integrated-then-edited patch: rep=%+v err=%v", rep, err)
+			}
+			if _, err := os.Stat(filepath.Join(cloneB, "b.txt")); !os.IsNotExist(err) {
+				t.Fatalf("expected dropped b.txt absent, err=%v", err)
+			}
+			docBytes, err := os.ReadFile(filepath.Join(cloneB, "doc.txt"))
+			if err != nil || strings.TrimSpace(string(docBytes)) != "v2" {
+				t.Fatalf("expected upstream doc v2 preserved, got %q (err=%v)", string(docBytes), err)
+			}
+			if _, err := os.Stat(filepath.Join(cloneB, "l2.txt")); err != nil {
+				t.Fatalf("expected l2.txt replayed, err=%v", err)
+			}
+			aheadAfter, behindAfter, err := r.AheadBehindRev(ctx, cloneB, headE)
+			if err != nil || aheadAfter != 1 || behindAfter != 0 {
+				t.Fatalf("expected only L2 (1 commit) ahead of E, got ahead=%d behind=%d err=%v", aheadAfter, behindAfter, err)
+			}
+		})
 
 		t.Run("RevertedUpstreamPreserved", func(t *testing.T) {
 			_, cloneA, cloneB, r := setupTwoClones(t)
