@@ -30,7 +30,14 @@ func ListConflicts(ctx context.Context, runner *gitexec.Runner, repos []config.R
 			return nil, fmt.Errorf("list conflicts in %s: %w", r.DisplayName(), err)
 		}
 		for _, b := range branches {
-			summary, _ := runner.BranchCommitSummary(ctx, r.Path, b)
+			summary, err := runner.BranchCommitSummary(ctx, r.Path, b)
+			if err != nil {
+				exists, checkErr := runner.LocalBranchExists(ctx, r.Path, b)
+				if checkErr == nil && !exists {
+					continue
+				}
+				return nil, fmt.Errorf("read summary for conflict branch %s in %s (%s): %w", b, r.DisplayName(), r.Path, err)
+			}
 			out = append(out, ConflictInfo{
 				RepoName:     r.DisplayName(),
 				RepoPath:     r.Path,
@@ -81,21 +88,22 @@ func DiffConflict(ctx context.Context, runner *gitexec.Runner, repo config.RepoC
 	return runner.DiffStat(ctx, repo.Path, repo.Branch, conflictBranch)
 }
 
-// ResolveKeepRemote discards the conflict branch locally and on remote (keeping the current pinned branch state).
+// ResolveKeepRemote discards the conflict branch on remote and locally (keeping the current pinned branch state).
 func ResolveKeepRemote(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {
 	if runner == nil {
 		runner = gitexec.NewRunner()
 	}
+	if err := deleteRemoteConflictBranch(ctx, runner, repo, conflictBranch); err != nil {
+		return err
+	}
 	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
 		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
 	}
-	// Best-effort remote deletion (ignore if already removed on remote).
-	_, _ = runner.DeleteRemoteBranch(ctx, repo.Path, repo.Remote, conflictBranch)
 	return nil
 }
 
 // ResolveKeepLocal applies the conflict branch's file tree onto the pinned branch as a new commit,
-// pushes it, and deletes the conflict branch locally and on remote.
+// pushes it, and deletes the conflict branch on remote and locally.
 func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {
 	if runner == nil {
 		runner = gitexec.NewRunner()
@@ -127,13 +135,33 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		if err := runner.Commit(ctx, repo.Path, msg); err != nil {
 			return fmt.Errorf("commit conflict resolution: %w", err)
 		}
-		if _, err := runner.Push(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
-			return fmt.Errorf("push conflict resolution: %w", err)
-		}
+	}
+	// Always confirm publication to remote before removing conflict backup branches
+	// (including retries where the resolution commit already existed locally).
+	if _, err := runner.Push(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+		return fmt.Errorf("push conflict resolution: %w", err)
+	}
+	if err := deleteRemoteConflictBranch(ctx, runner, repo, conflictBranch); err != nil {
+		return err
 	}
 	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
 		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
 	}
-	_, _ = runner.DeleteRemoteBranch(ctx, repo.Path, repo.Remote, conflictBranch)
 	return nil
+}
+
+func deleteRemoteConflictBranch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, conflictBranch string) error {
+	res, err := runner.DeleteRemoteBranch(ctx, repo.Path, repo.Remote, conflictBranch)
+	if err == nil {
+		return nil
+	}
+	stderr := strings.ToLower(res.Stderr)
+	if strings.Contains(stderr, "remote ref does not exist") || strings.Contains(stderr, "unable to delete") && strings.Contains(stderr, "remote ref does not exist") {
+		return nil
+	}
+	exists, _, _, checkErr := runner.RemoteBranchExists(ctx, repo.Path, repo.Remote, conflictBranch)
+	if checkErr == nil && !exists {
+		return nil
+	}
+	return fmt.Errorf("delete remote conflict branch %s/%s: %w", repo.Remote, conflictBranch, err)
 }

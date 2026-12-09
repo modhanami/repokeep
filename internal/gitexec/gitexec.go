@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/modhanami/repokeep/internal/config"
 )
 
 // Result captures stdout, stderr, and exit code from a git subprocess.
@@ -50,6 +53,10 @@ func NewRunner() *Runner {
 
 // Run executes a git command in dir with GIT_TERMINAL_PROMPT=0.
 func (r *Runner) Run(ctx context.Context, dir string, timeout time.Duration, args ...string) (Result, error) {
+	return r.runWithEnv(ctx, dir, timeout, nil, nil, args...)
+}
+
+func (r *Runner) runWithEnv(ctx context.Context, dir string, timeout time.Duration, extraEnv []string, stdinData []byte, args ...string) (Result, error) {
 	if timeout <= 0 {
 		timeout = r.LocalTimeout
 	}
@@ -69,7 +76,14 @@ func (r *Runner) Run(ctx context.Context, dir string, timeout time.Duration, arg
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	cmd.Env = env
+	if len(stdinData) > 0 {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -220,7 +234,11 @@ func (r *Runner) CheckIgnore(ctx context.Context, dir string, relPaths []string)
 
 // ConfigGet reads a git config key in dir (or globally if dir is empty).
 func (r *Runner) ConfigGet(ctx context.Context, dir, key string) (string, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "config", "--get", key)
+	args := []string{"config", "--get", key}
+	if strings.TrimSpace(dir) == "" {
+		args = []string{"config", "--global", "--get", key}
+	}
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
 	if err != nil {
 		if res.ExitCode == 1 {
 			return "", nil
@@ -274,9 +292,10 @@ func (r *Runner) DiffPatch(ctx context.Context, dir, baseRef, targetRef string) 
 	return res.Stdout, nil
 }
 
-// CheckoutTree replaces working tree files with those from ref.
+// CheckoutTree replaces index and working tree files with those from ref,
+// including removing files deleted on ref, without moving HEAD.
 func (r *Runner) CheckoutTree(ctx context.Context, dir, ref string) error {
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "checkout", ref, "--", ".")
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "read-tree", "-m", "-u", "HEAD", ref)
 	return err
 }
 
@@ -316,18 +335,43 @@ func (r *Runner) CurrentBranch(ctx context.Context, dir string) (string, error) 
 	return strings.TrimSpace(res.Stdout), nil
 }
 
+// GitDir returns the absolute path to the repository's per-worktree git directory.
+func (r *Runner) GitDir(ctx context.Context, dir string) (string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	raw := strings.TrimSpace(res.Stdout)
+	if raw == "" {
+		return filepath.Abs(filepath.Join(dir, ".git"))
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(dir, raw)
+	}
+	return filepath.Abs(raw)
+}
+
+// GitCommonDir returns the absolute path to the shared git directory (same as GitDir for main worktrees).
+func (r *Runner) GitCommonDir(ctx context.Context, dir string) (string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return r.GitDir(ctx, dir)
+	}
+	raw := strings.TrimSpace(res.Stdout)
+	if raw == "" {
+		return r.GitDir(ctx, dir)
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(dir, raw)
+	}
+	return filepath.Abs(raw)
+}
+
 // InProgressOperation returns the name of an active manual git operation or lock, or "".
 func (r *Runner) InProgressOperation(ctx context.Context, dir string) (string, error) {
-	gitDir := filepath.Join(dir, ".git")
-	if res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "--git-dir"); err == nil {
-		raw := strings.TrimSpace(res.Stdout)
-		if raw != "" {
-			if filepath.IsAbs(raw) {
-				gitDir = raw
-			} else {
-				gitDir = filepath.Join(dir, raw)
-			}
-		}
+	gitDir, err := r.GitDir(ctx, dir)
+	if err != nil {
+		gitDir = filepath.Join(dir, ".git")
 	}
 
 	checks := []struct {
@@ -338,6 +382,8 @@ func (r *Runner) InProgressOperation(ctx context.Context, dir string) (string, e
 		{"rebase-merge", "rebase"},
 		{"rebase-apply", "rebase"},
 		{"CHERRY_PICK_HEAD", "cherry-pick"},
+		{"REVERT_HEAD", "revert"},
+		{"sequencer", "sequencer"},
 		{"index.lock", "index.lock"},
 	}
 	for _, c := range checks {
@@ -348,9 +394,9 @@ func (r *Runner) InProgressOperation(ctx context.Context, dir string) (string, e
 	return "", nil
 }
 
-// StatusPaths returns all changed and untracked paths in dir.
+// StatusPaths returns all changed and untracked paths in dir without writing optional index locks.
 func (r *Runner) StatusPaths(ctx context.Context, dir string) ([]StatusEntry, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "status", "--porcelain", "-z", "-uall")
+	res, err := r.runWithEnv(ctx, dir, r.LocalTimeout, []string{"GIT_OPTIONAL_LOCKS=0"}, nil, "status", "--porcelain", "-z", "-uall")
 	if err != nil {
 		return nil, err
 	}
@@ -388,17 +434,67 @@ func (r *Runner) StagePath(ctx context.Context, dir, relPath string) error {
 	return err
 }
 
-// StageAllExcluding stages all changes while excluding files matching ignoreGlobs.
-func (r *Runner) StageAllExcluding(ctx context.Context, dir string, ignoreGlobs []string) error {
+// StageAllExcluding stages all changes while excluding files matching ignoreGlobs
+// and exact literalExcludes paths (which are never whitespace-trimmed).
+// Any already-staged index entries matching the exclusions are unstaged without
+// touching the working tree so excluded/oversized files cannot be committed accidentally.
+func (r *Runner) StageAllExcluding(ctx context.Context, dir string, ignoreGlobs []string, literalExcludes []string) error {
 	args := []string{"add", "-A", "--", "."}
-	for _, g := range ignoreGlobs {
-		g = strings.TrimSpace(g)
+	for _, raw := range ignoreGlobs {
+		g := config.NormalizeIgnoreGlob(raw)
 		if g == "" {
 			continue
 		}
-		args = append(args, ":(exclude)"+g)
+		if strings.Contains(g, "/") {
+			args = append(args, ":(top,exclude,glob)"+g)
+		} else {
+			args = append(args, ":(top,exclude,glob)**/"+g)
+		}
 	}
-	_, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	literalSet := make(map[string]struct{}, len(literalExcludes))
+	for _, raw := range literalExcludes {
+		if raw == "" {
+			continue
+		}
+		norm := strings.TrimPrefix(filepath.ToSlash(raw), "./")
+		if norm == "" {
+			continue
+		}
+		literalSet[norm] = struct{}{}
+		args = append(args, ":(top,exclude,literal)"+norm)
+	}
+	if _, err := r.Run(ctx, dir, r.LocalTimeout, args...); err != nil {
+		return err
+	}
+
+	if len(ignoreGlobs) == 0 && len(literalSet) == 0 {
+		return nil
+	}
+	staged, err := r.StagedFiles(ctx, dir)
+	if err != nil {
+		return err
+	}
+	var toUnstage []string
+	for _, p := range staged {
+		norm := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if _, isLit := literalSet[norm]; isLit || config.MatchesAnyIgnoreGlob(norm, ignoreGlobs) {
+			toUnstage = append(toUnstage, ":(top,literal)"+norm)
+		}
+	}
+	if len(toUnstage) == 0 {
+		return nil
+	}
+	hasCommits, err := r.HasCommits(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if hasCommits {
+		unstageArgs := append([]string{"reset", "-q", "HEAD", "--"}, toUnstage...)
+		_, err = r.Run(ctx, dir, r.LocalTimeout, unstageArgs...)
+		return err
+	}
+	rmArgs := append([]string{"rm", "-q", "--cached", "--"}, toUnstage...)
+	_, err = r.Run(ctx, dir, r.LocalTimeout, rmArgs...)
 	return err
 }
 
@@ -414,17 +510,19 @@ func (r *Runner) HasStagedChanges(ctx context.Context, dir string) (bool, error)
 	return false, err
 }
 
-// StagedFiles returns the list of staged relative paths.
+// StagedFiles returns the list of staged relative paths (preserving exact filenames).
 func (r *Runner) StagedFiles(ctx context.Context, dir string) ([]string, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "diff", "--cached", "--name-only")
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "diff", "--cached", "--name-only", "-z")
 	if err != nil {
 		return nil, err
 	}
+	if res.Stdout == "" {
+		return nil, nil
+	}
 	var out []string
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			out = append(out, filepath.ToSlash(line))
+	for _, entry := range strings.Split(res.Stdout, "\x00") {
+		if entry != "" {
+			out = append(out, filepath.ToSlash(entry))
 		}
 	}
 	return out, nil
@@ -468,16 +566,223 @@ func (r *Runner) PullRebase(ctx context.Context, dir, remote, branch string) (Re
 	return r.Run(ctx, dir, r.NetworkTimeout, "pull", "--rebase", remote, branch)
 }
 
+// PullFastForward runs `git pull --ff-only <remote> <branch>`.
+func (r *Runner) PullFastForward(ctx context.Context, dir, remote, branch string) (Result, error) {
+	return r.Run(ctx, dir, r.NetworkTimeout, "pull", "--ff-only", remote, branch)
+}
+
 // RebaseAbort aborts an in-progress rebase.
 func (r *Runner) RebaseAbort(ctx context.Context, dir string) error {
 	_, err := r.Run(ctx, dir, r.LocalTimeout, "rebase", "--abort")
 	return err
 }
 
+// RevParseHead returns the full commit hash of HEAD.
+func (r *Runner) RevParseHead(ctx context.Context, dir string) (string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
 // CreateBranch creates a branch at current HEAD without switching to it.
 func (r *Runner) CreateBranch(ctx context.Context, dir, name string) error {
-	_, err := r.Run(ctx, dir, r.LocalTimeout, "branch", name, "HEAD")
+	return r.CreateBranchAt(ctx, dir, name, "HEAD")
+}
+
+// CreateBranchAt creates a branch at startPoint without switching to it.
+func (r *Runner) CreateBranchAt(ctx context.Context, dir, name, startPoint string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "branch", name, startPoint)
 	return err
+}
+
+// LocalBranchExists reports whether refs/heads/<branch> exists locally.
+func (r *Runner) LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if err == nil {
+		return true, nil
+	}
+	if res.ExitCode == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// RemoteBranchExists queries the remote without modifying local refs.
+func (r *Runner) RemoteBranchExists(ctx context.Context, dir, remote, branch string) (bool, string, Result, error) {
+	res, err := r.Run(ctx, dir, r.NetworkTimeout, "ls-remote", "--heads", remote, "refs/heads/"+branch)
+	if err != nil {
+		return false, "", res, err
+	}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "refs/heads/"+branch {
+			return true, fields[0], res, nil
+		}
+	}
+	return false, "", res, nil
+}
+
+// CheckAttr runs `git check-attr --stdin -z <attr>` for relPaths and returns path -> value.
+func (r *Runner) CheckAttr(ctx context.Context, dir, attr string, relPaths []string) (map[string]string, error) {
+	out := make(map[string]string, len(relPaths))
+	if len(relPaths) == 0 {
+		return out, nil
+	}
+	var stdin bytes.Buffer
+	for _, p := range relPaths {
+		norm := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if norm == "" {
+			continue
+		}
+		stdin.WriteString(norm)
+		stdin.WriteByte(0)
+	}
+	if stdin.Len() == 0 {
+		return out, nil
+	}
+	res, err := r.runWithEnv(ctx, dir, r.LocalTimeout, []string{"GIT_OPTIONAL_LOCKS=0"}, stdin.Bytes(), "check-attr", "--stdin", "-z", attr)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(res.Stdout, "\x00")
+	for i := 0; i+2 < len(parts); i += 3 {
+		p := filepath.ToSlash(parts[i])
+		val := parts[i+2]
+		out[p] = val
+	}
+	return out, nil
+}
+
+// InspectRemoteAheadBehind computes (ahead, behind) relative to remote/branch without
+// mutating local refs, FETCH_HEAD, index, or object store (safe for dry-run).
+func (r *Runner) InspectRemoteAheadBehind(ctx context.Context, dir, remote, branch string, hasCommits bool) (int, int, bool, Result, error) {
+	exists, remoteSHA, res, err := r.RemoteBranchExists(ctx, dir, remote, branch)
+	if err != nil {
+		return 0, 0, false, res, err
+	}
+	if !exists {
+		return 0, 0, false, res, nil
+	}
+
+	var localHead string
+	if hasCommits {
+		localHead, err = r.RevParseHead(ctx, dir)
+		if err != nil {
+			return 0, 0, true, res, err
+		}
+		if localHead == remoteSHA {
+			return 0, 0, true, res, nil
+		}
+	}
+
+	// Fast path: remote commit already exists in local object database.
+	if _, err := r.Run(ctx, dir, r.LocalTimeout, "cat-file", "-e", remoteSHA+"^{commit}"); err == nil {
+		if !hasCommits {
+			cntRes, err := r.Run(ctx, dir, r.LocalTimeout, "rev-list", "--count", remoteSHA)
+			if err != nil {
+				return 0, 0, true, cntRes, err
+			}
+			behind, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
+			return 0, behind, true, cntRes, err
+		}
+		ahead, behind, err := r.revListLeftRight(ctx, dir, remoteSHA+"...HEAD")
+		return ahead, behind, true, res, err
+	}
+
+	// Isolated fetch into a temporary bare repository using alternates to read local objects.
+	commonDir, err := r.GitCommonDir(ctx, dir)
+	if err != nil {
+		return 0, 0, true, res, err
+	}
+	urlRes, err := r.Run(ctx, dir, r.LocalTimeout, "remote", "get-url", remote)
+	if err != nil {
+		return 0, 0, true, urlRes, err
+	}
+	remoteURL := strings.TrimSpace(urlRes.Stdout)
+	if remoteURL != "" && !strings.Contains(remoteURL, "://") && !strings.Contains(remoteURL, "@") && !filepath.IsAbs(remoteURL) {
+		// Resolve relative local remote path against dir.
+		candidate := filepath.Join(dir, remoteURL)
+		if _, statErr := os.Stat(candidate); statErr == nil {
+			remoteURL = candidate
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "repokeep-dryrun-*")
+	if err != nil {
+		return 0, 0, true, res, fmt.Errorf("create dry-run temp dir: %w", err)
+	}
+	defer removeAllWritable(tmpDir)
+
+	if _, err := r.Run(ctx, "", r.LocalTimeout, "init", "--bare", tmpDir); err != nil {
+		return 0, 0, true, res, err
+	}
+	altPath := filepath.Join(tmpDir, "objects", "info", "alternates")
+	if err := os.MkdirAll(filepath.Dir(altPath), 0o755); err != nil {
+		return 0, 0, true, res, err
+	}
+	if err := os.WriteFile(altPath, []byte(filepath.ToSlash(filepath.Join(commonDir, "objects"))+"\n"), 0o600); err != nil {
+		return 0, 0, true, res, err
+	}
+
+	fetchRes, err := r.Run(ctx, "", r.NetworkTimeout, "--git-dir="+tmpDir, "fetch", "--no-tags", remoteURL, "refs/heads/"+branch+":refs/heads/remote-tip")
+	if err != nil {
+		return 0, 0, true, fetchRes, err
+	}
+	if !hasCommits {
+		cntRes, err := r.Run(ctx, "", r.LocalTimeout, "--git-dir="+tmpDir, "rev-list", "--count", "refs/heads/remote-tip")
+		if err != nil {
+			return 0, 0, true, cntRes, err
+		}
+		behind, err := strconv.Atoi(strings.TrimSpace(cntRes.Stdout))
+		return 0, behind, true, cntRes, err
+	}
+	revRes, err := r.Run(ctx, "", r.LocalTimeout, "--git-dir="+tmpDir, "rev-list", "--left-right", "--count", "refs/heads/remote-tip..."+localHead)
+	if err != nil {
+		return 0, 0, true, revRes, err
+	}
+	ahead, behind, err := parseRevListLeftRight(revRes.Stdout)
+	return ahead, behind, true, revRes, err
+}
+
+func (r *Runner) revListLeftRight(ctx context.Context, dir, refSpec string) (int, int, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-list", "--left-right", "--count", refSpec)
+	if err != nil {
+		return 0, 0, err
+	}
+	return parseRevListLeftRight(res.Stdout)
+}
+
+func parseRevListLeftRight(stdout string) (int, int, error) {
+	fields := strings.Fields(stdout)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("unexpected rev-list output %q", stdout)
+	}
+	behind, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, err
+	}
+	ahead, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, err
+	}
+	return ahead, behind, nil
+}
+
+func removeAllWritable(root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		} else {
+			_ = os.Chmod(p, 0o600)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(root)
 }
 
 // ResetHard resets the current branch to ref.

@@ -7,6 +7,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/modhanami/repokeep/internal/config"
 )
 
 const lfsRuleSuffix = "filter=lfs diff=lfs merge=lfs -text"
@@ -39,6 +41,8 @@ type Options struct {
 	DryRun          bool
 	Extensions      []string
 	IgnoreGlobs     []string
+	// CheckFilterAttr optionally inspects effective git filter attributes (via `git check-attr filter`).
+	CheckFilterAttr func(relPaths []string) (map[string]string, error)
 }
 
 // Outcome reports changes made to .gitattributes and any skipped oversized files.
@@ -86,7 +90,7 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 			continue
 		}
 		base := path.Base(rel)
-		if matchesAnyGlob(base, opts.IgnoreGlobs) {
+		if config.MatchesAnyIgnoreGlob(rel, opts.IgnoreGlobs) {
 			continue
 		}
 
@@ -127,15 +131,33 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 			continue
 		}
 		if thresholdBytes > 0 && info.Size() > thresholdBytes {
+			pat, err := escapeGitAttributesPattern(rel)
+			if err != nil {
+				return Outcome{}, fmt.Errorf("encode .gitattributes pattern for %q: %w", rel, err)
+			}
 			candidates = append(candidates, candidate{
 				relPath: rel,
-				pattern: escapeGitAttributesPattern(rel),
+				pattern: pat,
 			})
 		}
 	}
 
 	if len(candidates) == 0 {
 		return Outcome{SkippedOversized: skippedOversized}, nil
+	}
+
+	// If git check-attr is available, skip candidates already covered by any .gitattributes or info/attributes.
+	var alreadyLFS map[string]string
+	if opts.CheckFilterAttr != nil {
+		candPaths := make([]string, len(candidates))
+		for i, c := range candidates {
+			candPaths[i] = c.relPath
+		}
+		attrs, err := opts.CheckFilterAttr(candPaths)
+		if err != nil {
+			return Outcome{}, fmt.Errorf("check gitattributes filter: %w", err)
+		}
+		alreadyLFS = attrs
 	}
 
 	attrPath := filepath.Join(repoDir, ".gitattributes")
@@ -149,6 +171,9 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 	var tracked []string
 
 	for _, c := range candidates {
+		if alreadyLFS != nil && alreadyLFS[c.relPath] == "lfs" {
+			continue
+		}
 		if _, ok := existingPatterns[c.pattern]; ok {
 			continue
 		}
@@ -181,13 +206,51 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 		b.WriteByte('\n')
 	}
 
-	tmp := attrPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return Outcome{}, fmt.Errorf("write temp .gitattributes: %w", err)
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Lstat(attrPath); statErr == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
 	}
-	if err := os.Rename(tmp, attrPath); err != nil {
-		_ = os.Remove(tmp)
-		return Outcome{}, fmt.Errorf("replace .gitattributes: %w", err)
+
+	tmpFile, err := os.CreateTemp(repoDir, ".gitattributes.tmp-*")
+	if err != nil {
+		return Outcome{}, fmt.Errorf("create temp .gitattributes: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	cleanupTmp := func(origErr error) error {
+		if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(origErr, fmt.Errorf("cleanup temp .gitattributes %s: %w", tmpName, rmErr))
+		}
+		return origErr
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
+		return Outcome{}, cleanupTmp(fmt.Errorf("chmod temp .gitattributes: %w", err))
+	}
+	if _, err := tmpFile.WriteString(b.String()); err != nil {
+		_ = tmpFile.Close()
+		return Outcome{}, cleanupTmp(fmt.Errorf("write temp .gitattributes: %w", err))
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return Outcome{}, cleanupTmp(fmt.Errorf("sync temp .gitattributes: %w", err))
+	}
+	if err := tmpFile.Close(); err != nil {
+		return Outcome{}, cleanupTmp(fmt.Errorf("close temp .gitattributes: %w", err))
+	}
+	if err := os.Rename(tmpName, attrPath); err != nil {
+		return Outcome{}, cleanupTmp(fmt.Errorf("replace .gitattributes: %w", err))
+	}
+
+	if opts.CheckFilterAttr != nil && len(tracked) > 0 {
+		verified, err := opts.CheckFilterAttr(tracked)
+		if err != nil {
+			return Outcome{}, fmt.Errorf("verify .gitattributes filter: %w", err)
+		}
+		for _, rel := range tracked {
+			if verified[rel] != "lfs" {
+				return Outcome{}, fmt.Errorf("generated .gitattributes rule did not activate filter=lfs for %q (got %q)", rel, verified[rel])
+			}
+		}
 	}
 
 	return Outcome{
@@ -198,17 +261,30 @@ func InspectAndTrack(repoDir string, relPaths []string, opts Options) (Outcome, 
 	}, nil
 }
 
-func matchesAnyGlob(name string, globs []string) bool {
-	for _, g := range globs {
-		if ok, err := filepath.Match(g, name); err == nil && ok {
-			return true
+func escapeGitAttributesPattern(rel string) (string, error) {
+	if strings.ContainsAny(rel, "\r\n") {
+		return "", errors.New("filename contains newline")
+	}
+	var b strings.Builder
+	b.Grow(len(rel) + 8)
+	for i := 0; i < len(rel); i++ {
+		ch := rel[i]
+		if i == 0 && (ch == '#' || ch == '!' || ch == '"') {
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+		case ' ', '\t':
+			b.WriteString("[[:space:]]")
+		default:
+			b.WriteByte(ch)
 		}
 	}
-	return false
-}
-
-func escapeGitAttributesPattern(rel string) string {
-	return strings.ReplaceAll(rel, " ", "[[:space:]]")
+	return b.String(), nil
 }
 
 func parseLFSPatterns(content string) map[string]struct{} {

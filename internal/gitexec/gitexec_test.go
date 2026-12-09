@@ -70,7 +70,7 @@ func TestGitExecFlow(t *testing.T) {
 		t.Fatalf("expected 2 status entries, got %+v (err=%v)", entries, err)
 	}
 
-	if err := r.StageAllExcluding(ctx, workDir, []string{"*.tmp"}); err != nil {
+	if err := r.StageAllExcluding(ctx, workDir, []string{"*.tmp"}, nil); err != nil {
 		t.Fatalf("StageAllExcluding: %v", err)
 	}
 

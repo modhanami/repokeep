@@ -26,11 +26,15 @@ func TestConflictHelpersKeepLocalAndKeepRemote(t *testing.T) {
 	repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
 
 	// Create a conflict on cloneB.
-	_ = os.WriteFile(filepath.Join(cloneA, "notes.md"), []byte("remote version\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(cloneA, "notes.md"), []byte("remote version\n"), 0o644); err != nil {
+		t.Fatalf("write cloneA notes.md: %v", err)
+	}
 	if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
 		t.Fatalf("sync A: %v", err)
 	}
-	_ = os.WriteFile(filepath.Join(cloneB, "notes.md"), []byte("local version\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(cloneB, "notes.md"), []byte("local version\n"), 0o644); err != nil {
+		t.Fatalf("write cloneB notes.md: %v", err)
+	}
 	rep, err := sB.SyncOnce(ctx, repoB, cfg)
 	if err != nil || rep.ConflictBranch == "" {
 		t.Fatalf("expected conflict branch, got rep=%+v err=%v", rep, err)
@@ -66,11 +70,15 @@ func TestConflictHelpersKeepLocalAndKeepRemote(t *testing.T) {
 	if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
 		t.Fatalf("sync A catchup: %v", err)
 	}
-	_ = os.WriteFile(filepath.Join(cloneA, "notes.md"), []byte("remote v2\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(cloneA, "notes.md"), []byte("remote v2\n"), 0o644); err != nil {
+		t.Fatalf("write cloneA notes.md v2: %v", err)
+	}
 	if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
 		t.Fatalf("sync A v2: %v", err)
 	}
-	_ = os.WriteFile(filepath.Join(cloneB, "notes.md"), []byte("local v2\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(cloneB, "notes.md"), []byte("local v2\n"), 0o644); err != nil {
+		t.Fatalf("write cloneB notes.md v2: %v", err)
+	}
 	rep2, err := sB.SyncOnce(ctx, repoB, cfg)
 	if err != nil || rep2.ConflictBranch == "" {
 		t.Fatalf("expected second conflict branch, got rep=%+v err=%v", rep2, err)

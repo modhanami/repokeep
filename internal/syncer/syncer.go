@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -76,12 +76,33 @@ func New(runner *gitexec.Runner) *Syncer {
 	}
 }
 
-func (s *Syncer) lockRepo(path string) func() {
+func (s *Syncer) canonicalLockKey(ctx context.Context, p string) string {
+	target := p
+	if s.Git != nil {
+		if root, err := s.Git.RepoRoot(ctx, p); err == nil && strings.TrimSpace(root) != "" {
+			target = root
+		}
+	}
+	if abs, err := filepath.Abs(target); err == nil {
+		target = abs
+	}
+	if eval, err := filepath.EvalSymlinks(target); err == nil {
+		target = eval
+	}
+	key := filepath.ToSlash(filepath.Clean(target))
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func (s *Syncer) lockRepo(ctx context.Context, path string) func() {
+	key := s.canonicalLockKey(ctx, path)
 	s.mu.Lock()
-	m, ok := s.repoLocks[path]
+	m, ok := s.repoLocks[key]
 	if !ok {
 		m = &sync.Mutex{}
-		s.repoLocks[path] = m
+		s.repoLocks[key] = m
 	}
 	s.mu.Unlock()
 
@@ -91,7 +112,7 @@ func (s *Syncer) lockRepo(path string) func() {
 
 // SyncOnce executes one full sync cycle for repo.
 func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg config.Config) (SyncReport, error) {
-	unlock := s.lockRepo(repo.Path)
+	unlock := s.lockRepo(ctx, repo.Path)
 	defer unlock()
 
 	nowFn := s.Now
@@ -122,6 +143,19 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, err
 	}
 
+	gitDir, err := s.Git.GitDir(ctx, repo.Path)
+	if err != nil {
+		report.State = StateNeedsAttention
+		report.Message = "failed to resolve git directory"
+		return report, err
+	}
+	pending, err := loadPendingState(gitDir)
+	if err != nil {
+		report.State = StateNeedsAttention
+		report.Message = "failed to load pending sync state"
+		return report, err
+	}
+
 	// Step 2 & 3: Local LFS guardrails, pre_commit_hook, stage, and commit (skipped in pull_only mode).
 	if mode != config.SyncModePullOnly {
 		entries, err := s.Git.StatusPaths(ctx, repo.Path)
@@ -147,6 +181,9 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		}
 
 		relPaths := statusRelPaths(entries)
+		checkAttrFn := func(paths []string) (map[string]string, error) {
+			return s.Git.CheckAttr(ctx, repo.Path, "filter", paths)
+		}
 		lfsOut, err := lfsguard.InspectAndTrack(repo.Path, relPaths, lfsguard.Options{
 			ThresholdMB:     effCfg.LFSThresholdMB,
 			MaxFileMB:       effCfg.MaxFileMB,
@@ -154,6 +191,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			AutoLFS:         &autoLFS,
 			Extensions:      effCfg.LFSExtensions,
 			IgnoreGlobs:     effCfg.IgnoreGlobs,
+			CheckFilterAttr: checkAttrFn,
 		})
 		if err != nil {
 			var tooLarge *lfsguard.FileTooLargeError
@@ -169,6 +207,26 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		report.AddedLFSRules = lfsOut.AddedRules
 		report.SkippedOversized = lfsOut.SkippedOversized
 
+		stageable := filterStageablePaths(relPaths, effCfg.IgnoreGlobs, lfsOut.SkippedOversized)
+		needsLFSFilter := lfsOut.AttributesUpdated || len(lfsOut.TrackedFiles) > 0
+		if !needsLFSFilter && len(stageable) > 0 {
+			if attrs, attrErr := checkAttrFn(stageable); attrErr == nil {
+				for _, p := range stageable {
+					if attrs[p] == "lfs" {
+						needsLFSFilter = true
+						break
+					}
+				}
+			}
+		}
+		if needsLFSFilter {
+			if err := s.ensureLFSCleanFilter(ctx, repo.Path); err != nil {
+				report.State = StateNeedsAttention
+				report.Message = "Git LFS clean filter is not configured"
+				return report, err
+			}
+		}
+
 		// Stage .gitattributes first so Git LFS clean filters apply on first commit.
 		if lfsOut.AttributesUpdated {
 			if err := s.Git.StagePath(ctx, repo.Path, ".gitattributes"); err != nil {
@@ -178,10 +236,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			}
 		}
 
-		excludeSpecs := append([]string(nil), effCfg.IgnoreGlobs...)
-		excludeSpecs = append(excludeSpecs, lfsOut.SkippedOversized...)
 		if len(entries) > 0 || lfsOut.AttributesUpdated {
-			if err := s.Git.StageAllExcluding(ctx, repo.Path, excludeSpecs); err != nil {
+			if err := s.Git.StageAllExcluding(ctx, repo.Path, effCfg.IgnoreGlobs, lfsOut.SkippedOversized); err != nil {
 				report.State = StateNeedsAttention
 				report.Message = "git add failed"
 				return report, err
@@ -217,7 +273,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		}
 	}
 
-	// Handle brand-new repositories with no commits yet.
+	// Handle brand-new repositories with no local commits yet.
 	hasCommits, err := s.Git.HasCommits(ctx, repo.Path)
 	if err != nil {
 		report.State = StateNeedsAttention
@@ -225,8 +281,72 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, err
 	}
 	if !hasCommits {
-		report.State = StateIdle
-		report.Message = finalizeMessage("empty repository", report.SkippedOversized)
+		if mode == config.SyncModePushOnly {
+			report.State = StateIdle
+			report.Message = finalizeMessage("empty repository", report.SkippedOversized)
+			report.CompletedAt = nowFn()
+			return report, nil
+		}
+		if res, err := s.Git.Fetch(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+			if gitexec.IsNetworkError(res.Stderr) {
+				report.State = StateOffline
+				report.Message = "offline: remote fetch failed"
+				return report, err
+			}
+			if isMissingRemoteRef(res.Stderr) {
+				report.State = StateIdle
+				report.Message = finalizeMessage("empty repository", report.SkippedOversized)
+				report.CompletedAt = nowFn()
+				return report, nil
+			}
+			report.State = StateNeedsAttention
+			report.Message = "remote fetch failed"
+			return report, err
+		}
+		// Remote branch exists while local HEAD is unborn: initialize from remote.
+		if mode == config.SyncModePullOnly {
+			entries, err := s.Git.StatusPaths(ctx, repo.Path)
+			if err != nil {
+				report.State = StateNeedsAttention
+				report.Message = "git status failed"
+				return report, err
+			}
+			if len(entries) > 0 {
+				report.State = StatePaused
+				report.Message = "auto-paused (pull_only): uncommitted local changes prevent pull"
+				report.CompletedAt = nowFn()
+				return report, nil
+			}
+		}
+		if pullRes, err := s.Git.PullFastForward(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
+			if gitexec.IsNetworkError(pullRes.Stderr) {
+				report.State = StateOffline
+				report.Message = "offline: pull failed"
+				return report, err
+			}
+			report.State = StateNeedsAttention
+			report.Message = "initial pull failed"
+			return report, err
+		}
+		report.Pulled = true
+		pending.PendingLFSPull = true
+		if strings.TrimSpace(repo.PostPullHook) != "" {
+			pending.PendingPostPull = true
+		}
+		if err := savePendingState(gitDir, pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to persist pending sync state"
+			return report, err
+		}
+		if err := s.completePendingPostPull(ctx, repo, gitDir, &pending, &report); err != nil {
+			return report, err
+		}
+		report.State = StateSynced
+		if mode == config.SyncModePullOnly {
+			report.Message = "synced (pull_only)"
+		} else {
+			report.Message = finalizeMessage("synced", report.SkippedOversized)
+		}
 		report.CompletedAt = nowFn()
 		return report, nil
 	}
@@ -292,36 +412,44 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			}
 			pullRes, err := s.Git.PullRebase(ctx, repo.Path, repo.Remote, repo.Branch)
 			if err != nil {
-				op, _ := s.Git.InProgressOperation(ctx, repo.Path)
-				if op != "rebase" && gitexec.IsNetworkError(pullRes.Stderr) {
-					report.State = StateOffline
-					report.Message = "offline: pull failed"
+				op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
+				if opErr != nil {
+					report.State = StateNeedsAttention
+					report.Message = "failed to inspect pull state"
+					return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", err, opErr)
+				}
+				if op != "rebase" {
+					if gitexec.IsNetworkError(pullRes.Stderr) {
+						report.State = StateOffline
+						report.Message = "offline: pull failed"
+						return report, err
+					}
+					report.State = StateNeedsAttention
+					report.Message = "pull_only: pull failed"
 					return report, err
 				}
-				_ = s.Git.RebaseAbort(ctx, repo.Path)
+				if abortErr := s.Git.RebaseAbort(ctx, repo.Path); abortErr != nil {
+					report.State = StateNeedsAttention
+					report.Message = "pull_only: rebase abort failed"
+					return report, fmt.Errorf("pull_only rebase failed (%v) and rebase --abort failed: %w", err, abortErr)
+				}
 				report.State = StateNeedsAttention
 				report.Message = "pull_only: local commits diverge from remote"
 				return report, err
 			}
 			report.Pulled = true
-			if lfsRes, err := s.Git.LFSPull(ctx, repo.Path); err != nil {
-				if gitexec.IsNetworkError(lfsRes.Stderr) {
-					report.State = StateOffline
-					report.Message = "offline: git lfs pull failed"
-					return report, err
-				}
+			pending.PendingLFSPull = true
+			if strings.TrimSpace(repo.PostPullHook) != "" {
+				pending.PendingPostPull = true
+			}
+			if err := savePendingState(gitDir, pending); err != nil {
 				report.State = StateNeedsAttention
-				report.Message = "git lfs pull failed"
+				report.Message = "failed to persist pending sync state"
 				return report, err
 			}
-			if strings.TrimSpace(repo.PostPullHook) != "" {
-				if err := s.runHook(ctx, "post_pull", repo.PostPullHook, repo); err != nil {
-					report.State = StateNeedsAttention
-					report.Message = "post_pull hook failed"
-					return report, err
-				}
-				report.HooksRun = append(report.HooksRun, "post_pull")
-			}
+		}
+		if err := s.completePendingPostPull(ctx, repo, gitDir, &pending, &report); err != nil {
+			return report, err
 		}
 		report.State = StateSynced
 		report.Message = "synced (pull_only)"
@@ -358,18 +486,40 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 
 	// Two-way mode: rebase onto remote, pull LFS, run post_pull_hook, and push.
 	if behind > 0 {
+		prePullHead, headErr := s.Git.RevParseHead(ctx, repo.Path)
+		if headErr != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to capture HEAD before pull"
+			return report, headErr
+		}
 		pullRes, err := s.Git.PullRebase(ctx, repo.Path, repo.Remote, repo.Branch)
 		if err != nil {
-			op, _ := s.Git.InProgressOperation(ctx, repo.Path)
-			if op != "rebase" && gitexec.IsNetworkError(pullRes.Stderr) {
-				report.State = StateOffline
-				report.Message = "offline: pull failed"
+			op, opErr := s.Git.InProgressOperation(ctx, repo.Path)
+			if opErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to inspect pull state"
+				return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", err, opErr)
+			}
+			if op != "rebase" {
+				if gitexec.IsNetworkError(pullRes.Stderr) {
+					report.State = StateOffline
+					report.Message = "offline: pull failed"
+					return report, err
+				}
+				// Do NOT enter conflict fallback or reset --hard when no rebase started
+				// (e.g. pull refused dirty worktree containing skipped oversized tracked edits).
+				report.State = StateNeedsAttention
+				report.Message = "pull failed (worktree preserved)"
 				return report, err
 			}
-			// Rebase conflict: preserve local work on a conflict branch and unblock main.
-			_ = s.Git.RebaseAbort(ctx, repo.Path)
+			// Rebase conflict: abort back to prePullHead, preserve local work on conflict branch, then fast-forward.
+			if abortErr := s.Git.RebaseAbort(ctx, repo.Path); abortErr != nil {
+				report.State = StateNeedsAttention
+				report.Message = "rebase conflict: rebase --abort failed"
+				return report, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", err, abortErr)
+			}
 			conflictBranch := fmt.Sprintf("sync-conflict/%s-%s", s.host(), nowFn().UTC().Format("20060102-150405"))
-			if bErr := s.Git.CreateBranch(ctx, repo.Path, conflictBranch); bErr != nil {
+			if bErr := s.Git.CreateBranchAt(ctx, repo.Path, conflictBranch, prePullHead); bErr != nil {
 				report.State = StateNeedsAttention
 				report.Message = "failed to create conflict branch"
 				return report, bErr
@@ -386,7 +536,32 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				report.Message = "failed to fast-forward after conflict"
 				return report, rErr
 			}
-			_, _ = s.Git.LFSPull(ctx, repo.Path)
+			pending.PendingLFSPull = true
+			if err := savePendingState(gitDir, pending); err != nil {
+				report.State = StateNeedsAttention
+				report.ConflictBranch = conflictBranch
+				report.Message = "failed to persist pending LFS state after conflict"
+				return report, err
+			}
+			if lfsRes, lfsErr := s.Git.LFSPull(ctx, repo.Path); lfsErr != nil {
+				report.Pulled = true
+				report.ConflictBranch = conflictBranch
+				if gitexec.IsNetworkError(lfsRes.Stderr) {
+					report.State = StateOffline
+					report.Message = fmt.Sprintf("conflict preserved on %s, but offline during git lfs pull", conflictBranch)
+					return report, lfsErr
+				}
+				report.State = StateNeedsAttention
+				report.Message = fmt.Sprintf("conflict preserved on %s, but git lfs pull failed", conflictBranch)
+				return report, lfsErr
+			}
+			pending.PendingLFSPull = false
+			if err := savePendingState(gitDir, pending); err != nil {
+				report.State = StateNeedsAttention
+				report.ConflictBranch = conflictBranch
+				report.Message = "failed to update pending sync state"
+				return report, err
+			}
 			report.State = StateNeedsAttention
 			report.Pulled = true
 			report.ConflictBranch = conflictBranch
@@ -396,24 +571,14 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		}
 
 		report.Pulled = true
-		if lfsRes, err := s.Git.LFSPull(ctx, repo.Path); err != nil {
-			if gitexec.IsNetworkError(lfsRes.Stderr) {
-				report.State = StateOffline
-				report.Message = "offline: git lfs pull failed"
-				return report, err
-			}
-			report.State = StateNeedsAttention
-			report.Message = "git lfs pull failed"
-			return report, err
-		}
-
+		pending.PendingLFSPull = true
 		if strings.TrimSpace(repo.PostPullHook) != "" {
-			if err := s.runHook(ctx, "post_pull", repo.PostPullHook, repo); err != nil {
-				report.State = StateNeedsAttention
-				report.Message = "post_pull hook failed"
-				return report, err
-			}
-			report.HooksRun = append(report.HooksRun, "post_pull")
+			pending.PendingPostPull = true
+		}
+		if err := savePendingState(gitDir, pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to persist pending sync state"
+			return report, err
 		}
 
 		ahead, _, err = s.Git.AheadBehind(ctx, repo.Path, repo.Remote, repo.Branch)
@@ -422,6 +587,10 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 			report.Message = "failed to recompute ahead count"
 			return report, err
 		}
+	}
+
+	if err := s.completePendingPostPull(ctx, repo, gitDir, &pending, &report); err != nil {
+		return report, err
 	}
 
 	// Step 5: Push local commits.
@@ -448,7 +617,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 
 // DryRun previews what SyncOnce would do without mutating .gitattributes, index, commits, branches, or remote.
 func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.Config) (SyncReport, error) {
-	unlock := s.lockRepo(repo.Path)
+	unlock := s.lockRepo(ctx, repo.Path)
 	defer unlock()
 
 	nowFn := s.Now
@@ -498,12 +667,15 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 			DryRun:          true,
 			Extensions:      effCfg.LFSExtensions,
 			IgnoreGlobs:     effCfg.IgnoreGlobs,
+			CheckFilterAttr: func(paths []string) (map[string]string, error) {
+				return s.Git.CheckAttr(ctx, repo.Path, "filter", paths)
+			},
 		})
 		if err != nil {
 			var tooLarge *lfsguard.FileTooLargeError
 			if errors.As(err, &tooLarge) {
 				report.State = StateNeedsAttention
-				report.Message = "dry-run: blocked — " + tooLarge.Error()
+				report.Message = "dry-run: blocked - " + tooLarge.Error()
 				return report, err
 			}
 			report.State = StateNeedsAttention
@@ -539,7 +711,33 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 		report.Message = "failed to inspect repository HEAD"
 		return report, err
 	}
-	if !hasCommits {
+	if !hasCommits && mode == config.SyncModePushOnly {
+		if len(report.WouldCommitFiles) > 0 {
+			report.WouldPushCommits = 1
+			report.State = StateSynced
+			report.Message = finalizeMessage(formatDryRunSummary(report), report.SkippedOversized)
+		} else {
+			report.State = StateIdle
+			report.Message = finalizeMessage("dry-run: empty repository", report.SkippedOversized)
+		}
+		report.CompletedAt = nowFn()
+		return report, nil
+	}
+
+	// Isolated remote inspection without mutating local refs, FETCH_HEAD, or index.
+	ahead, behind, remoteExists, res, err := s.Git.InspectRemoteAheadBehind(ctx, repo.Path, repo.Remote, repo.Branch, hasCommits)
+	if err != nil {
+		if gitexec.IsNetworkError(res.Stderr) {
+			report.State = StateOffline
+			report.Message = "dry-run: offline (remote inspect failed)"
+			return report, err
+		}
+		report.State = StateNeedsAttention
+		report.Message = "dry-run: remote inspect failed"
+		return report, err
+	}
+
+	if !hasCommits && !remoteExists {
 		if len(report.WouldCommitFiles) > 0 {
 			if mode != config.SyncModePullOnly {
 				report.WouldPushCommits = 1
@@ -554,34 +752,9 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 		return report, nil
 	}
 
-	// Read-only fetch to inspect remote ahead/behind accurately.
-	remoteMissing := false
-	if res, err := s.Git.Fetch(ctx, repo.Path, repo.Remote, repo.Branch); err != nil {
-		if gitexec.IsNetworkError(res.Stderr) {
-			report.State = StateOffline
-			report.Message = "dry-run: offline (remote fetch failed)"
-			return report, err
-		}
-		if isMissingRemoteRef(res.Stderr) {
-			remoteMissing = true
-		} else {
-			report.State = StateNeedsAttention
-			report.Message = "dry-run: remote fetch failed"
-			return report, err
-		}
-	}
-
-	var ahead, behind int
-	if remoteMissing {
-		if mode != config.SyncModePullOnly {
+	if !remoteExists {
+		if mode != config.SyncModePullOnly && hasCommits {
 			ahead = 1
-		}
-	} else {
-		ahead, behind, err = s.Git.AheadBehind(ctx, repo.Path, repo.Remote, repo.Branch)
-		if err != nil {
-			report.State = StateNeedsAttention
-			report.Message = "dry-run: failed to compute ahead/behind"
-			return report, err
 		}
 	}
 
@@ -595,7 +768,7 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 		report.WouldPullCommits = behind
 		if behind > 0 && len(entries) > 0 {
 			report.State = StatePaused
-			report.Message = "dry-run: auto-paused (pull_only) — uncommitted local changes prevent pull"
+			report.Message = "dry-run: auto-paused (pull_only) - uncommitted local changes prevent pull"
 			report.CompletedAt = nowFn()
 			return report, nil
 		}
@@ -607,7 +780,7 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 		if wouldPush > 0 && behind > 0 {
 			report.WouldPushCommits = wouldPush
 			report.State = StateNeedsAttention
-			report.Message = fmt.Sprintf("dry-run: push_only would fail — remote is ahead by %d commit(s)", behind)
+			report.Message = fmt.Sprintf("dry-run: push_only would fail - remote is ahead by %d commit(s)", behind)
 			report.CompletedAt = nowFn()
 			return report, fmt.Errorf("push_only: remote %s/%s is ahead by %d commit(s)", repo.Remote, repo.Branch, behind)
 		}
@@ -624,6 +797,72 @@ func (s *Syncer) DryRun(ctx context.Context, repo config.RepoConfig, cfg config.
 	report.Message = finalizeMessage(formatDryRunSummary(report), report.SkippedOversized)
 	report.CompletedAt = nowFn()
 	return report, nil
+}
+
+func (s *Syncer) ensureLFSCleanFilter(ctx context.Context, dir string) error {
+	val, err := s.Git.ConfigGet(ctx, dir, "filter.lfs.clean")
+	if err != nil {
+		return fmt.Errorf("read filter.lfs.clean: %w", err)
+	}
+	if strings.TrimSpace(val) != "" {
+		return nil
+	}
+	if err := s.Git.EnsureLFSLocal(ctx, dir); err != nil {
+		return fmt.Errorf("configure local Git LFS filter: %w", err)
+	}
+	val, err = s.Git.ConfigGet(ctx, dir, "filter.lfs.clean")
+	if err != nil {
+		return fmt.Errorf("verify filter.lfs.clean: %w", err)
+	}
+	if strings.TrimSpace(val) == "" {
+		return errors.New("filter.lfs.clean is still unset after git lfs install --local")
+	}
+	return nil
+}
+
+func (s *Syncer) completePendingPostPull(ctx context.Context, repo config.RepoConfig, gitDir string, pending *pendingSyncState, report *SyncReport) error {
+	if pending.PendingLFSPull {
+		if lfsRes, err := s.Git.LFSPull(ctx, repo.Path); err != nil {
+			if gitexec.IsNetworkError(lfsRes.Stderr) {
+				report.State = StateOffline
+				report.Message = "offline: git lfs pull failed"
+				return err
+			}
+			report.State = StateNeedsAttention
+			report.Message = "git lfs pull failed"
+			return err
+		}
+		pending.PendingLFSPull = false
+		if err := savePendingState(gitDir, *pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to update pending sync state"
+			return err
+		}
+	}
+	if pending.PendingPostPull {
+		if strings.TrimSpace(repo.PostPullHook) == "" {
+			pending.PendingPostPull = false
+			if err := savePendingState(gitDir, *pending); err != nil {
+				report.State = StateNeedsAttention
+				report.Message = "failed to update pending sync state"
+				return err
+			}
+			return nil
+		}
+		if err := s.runHook(ctx, "post_pull", repo.PostPullHook, repo); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "post_pull hook failed"
+			return err
+		}
+		report.HooksRun = append(report.HooksRun, "post_pull")
+		pending.PendingPostPull = false
+		if err := savePendingState(gitDir, *pending); err != nil {
+			report.State = StateNeedsAttention
+			report.Message = "failed to update pending sync state"
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Syncer) checkPreconditions(ctx context.Context, repo config.RepoConfig, report *SyncReport) (bool, error) {
@@ -695,22 +934,12 @@ func filterStageablePaths(relPaths, ignoreGlobs, skippedOversized []string) []st
 		if _, skipped := skipSet[rel]; skipped {
 			continue
 		}
-		base := path.Base(rel)
-		if matchesGlobList(base, ignoreGlobs) {
+		if config.MatchesAnyIgnoreGlob(rel, ignoreGlobs) {
 			continue
 		}
 		out = append(out, rel)
 	}
 	return out
-}
-
-func matchesGlobList(name string, globs []string) bool {
-	for _, g := range globs {
-		if ok, err := filepath.Match(g, name); err == nil && ok {
-			return true
-		}
-	}
-	return false
 }
 
 func containsString(list []string, target string) bool {

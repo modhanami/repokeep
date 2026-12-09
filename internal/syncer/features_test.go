@@ -50,7 +50,21 @@ func TestSyncOnceCommitMessageTemplate(t *testing.T) {
 
 func TestDryRunDoesNotMutateRepo(t *testing.T) {
 	ctx := context.Background()
-	_, cloneA, _, r := setupTwoClones(t)
+	_, cloneA, cloneB, r := setupTwoClones(t)
+
+	// Advance remote from cloneB before previewing cloneA.
+	if err := os.WriteFile(filepath.Join(cloneB, "remote-ahead.md"), []byte("ahead\n"), 0o644); err != nil {
+		t.Fatalf("write remote-ahead.md: %v", err)
+	}
+	if err := r.StagePath(ctx, cloneB, "remote-ahead.md"); err != nil {
+		t.Fatalf("stage remote-ahead.md: %v", err)
+	}
+	if err := r.Commit(ctx, cloneB, "remote advance"); err != nil {
+		t.Fatalf("commit remote advance: %v", err)
+	}
+	if _, err := r.Push(ctx, cloneB, "origin", "main"); err != nil {
+		t.Fatalf("push remote advance: %v", err)
+	}
 
 	s := New(r)
 	s.Hostname = "work-pc"
@@ -72,6 +86,15 @@ func TestDryRunDoesNotMutateRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rev-parse HEAD: %v", err)
 	}
+	beforeOrigin, err := r.Run(ctx, cloneA, 0, "rev-parse", "refs/remotes/origin/main")
+	if err != nil {
+		t.Fatalf("rev-parse origin/main: %v", err)
+	}
+	beforeIndex, err := os.ReadFile(filepath.Join(cloneA, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read .git/index before: %v", err)
+	}
+	beforeFetchHead, beforeFetchHeadErr := os.ReadFile(filepath.Join(cloneA, ".git", "FETCH_HEAD"))
 
 	rep, err := s.DryRun(ctx, repo, cfg)
 	if err != nil {
@@ -89,6 +112,9 @@ func TestDryRunDoesNotMutateRepo(t *testing.T) {
 	if !strings.Contains(rep.CommitMessage, "[skip ci]") {
 		t.Fatalf("expected rendered template in dry-run, got %q", rep.CommitMessage)
 	}
+	if rep.WouldPullCommits != 1 {
+		t.Fatalf("expected WouldPullCommits=1, got %d", rep.WouldPullCommits)
+	}
 	if rep.WouldPushCommits != 1 {
 		t.Fatalf("expected WouldPushCommits=1, got %d", rep.WouldPushCommits)
 	}
@@ -96,7 +122,7 @@ func TestDryRunDoesNotMutateRepo(t *testing.T) {
 		t.Fatalf("expected WouldRunHooks=[pre_commit], got %+v", rep.WouldRunHooks)
 	}
 
-	// Verify zero mutations occurred.
+	// Verify zero mutations occurred to .gitattributes, HEAD, origin/main, FETCH_HEAD, and index.
 	if _, statErr := os.Stat(filepath.Join(cloneA, ".gitattributes")); !os.IsNotExist(statErr) {
 		t.Fatalf("dry-run must not write .gitattributes")
 	}
@@ -106,6 +132,24 @@ func TestDryRunDoesNotMutateRepo(t *testing.T) {
 	}
 	if strings.TrimSpace(beforeHead.Stdout) != strings.TrimSpace(afterHead.Stdout) {
 		t.Fatalf("dry-run mutated HEAD: %s -> %s", beforeHead.Stdout, afterHead.Stdout)
+	}
+	afterOrigin, err := r.Run(ctx, cloneA, 0, "rev-parse", "refs/remotes/origin/main")
+	if err != nil {
+		t.Fatalf("rev-parse origin/main after: %v", err)
+	}
+	if strings.TrimSpace(beforeOrigin.Stdout) != strings.TrimSpace(afterOrigin.Stdout) {
+		t.Fatalf("dry-run mutated origin/main: %s -> %s", beforeOrigin.Stdout, afterOrigin.Stdout)
+	}
+	afterIndex, err := os.ReadFile(filepath.Join(cloneA, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read .git/index after: %v", err)
+	}
+	if string(beforeIndex) != string(afterIndex) {
+		t.Fatalf("dry-run mutated .git/index")
+	}
+	afterFetchHead, afterFetchHeadErr := os.ReadFile(filepath.Join(cloneA, ".git", "FETCH_HEAD"))
+	if (beforeFetchHeadErr == nil) != (afterFetchHeadErr == nil) || string(beforeFetchHead) != string(afterFetchHead) {
+		t.Fatalf("dry-run mutated .git/FETCH_HEAD")
 	}
 }
 

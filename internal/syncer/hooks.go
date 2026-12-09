@@ -7,12 +7,44 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modhanami/repokeep/internal/config"
 )
 
-const defaultHookTimeout = 30 * time.Second
+const (
+	defaultHookTimeout   = 30 * time.Second
+	hookOutputLimitBytes = 8 * 1024
+	hookWaitDelay        = 2 * time.Second
+)
+
+type limitedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+		}
+	}
+	// Always report full write so verbose hooks do not hit SIGPIPE/EPIPE.
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo config.RepoConfig) error {
 	command = strings.TrimSpace(command)
@@ -28,7 +60,8 @@ func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo con
 
 	shell, args := hookShellArgs(command)
 	cmd := exec.CommandContext(runCtx, shell, args...)
-	configureHookCmd(cmd)
+	configureHookCmd(cmd, command)
+	cmd.WaitDelay = hookWaitDelay
 	cmd.Dir = repo.Path
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
@@ -39,9 +72,9 @@ func (s *Syncer) runHook(ctx context.Context, hookName, command string, repo con
 		"REPOKEEP_REMOTE="+repo.Remote,
 	)
 
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := &limitedBuffer{limit: hookOutputLimitBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
 
 	if err := cmd.Run(); err != nil {
 		detail := strings.TrimSpace(out.String())
