@@ -2040,6 +2040,9 @@ func TestReviewFixesSyncer(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(cloneB, "run.sh"), []byte("echo v1\n"), 0o755); err != nil {
 				t.Fatalf("write local run.sh v1: %v", err)
 			}
+			if err := os.Chmod(filepath.Join(cloneB, "run.sh"), 0o755); err != nil {
+				t.Fatalf("chmod 0755 local run.sh: %v", err)
+			}
 			if err := r.StagePath(ctx, cloneB, "run.sh"); err != nil {
 				t.Fatalf("stage local run.sh: %v", err)
 			}
@@ -2057,6 +2060,9 @@ func TestReviewFixesSyncer(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(cloneA, "run.sh"), []byte("echo v1\n"), 0o755); err != nil {
 				t.Fatalf("write upstream run.sh v1: %v", err)
 			}
+			if err := os.Chmod(filepath.Join(cloneA, "run.sh"), 0o755); err != nil {
+				t.Fatalf("chmod 0755 upstream run.sh: %v", err)
+			}
 			if err := r.StagePath(ctx, cloneA, "run.sh"); err != nil {
 				t.Fatalf("stage upstream run.sh: %v", err)
 			}
@@ -2068,6 +2074,9 @@ func TestReviewFixesSyncer(t *testing.T) {
 			}
 			if err := os.WriteFile(filepath.Join(cloneA, "run.sh"), []byte("echo v2\n"), 0o644); err != nil {
 				t.Fatalf("write upstream run.sh v2: %v", err)
+			}
+			if err := os.Chmod(filepath.Join(cloneA, "run.sh"), 0o644); err != nil {
+				t.Fatalf("chmod 0644 upstream run.sh: %v", err)
 			}
 			if err := r.StagePath(ctx, cloneA, "run.sh"); err != nil {
 				t.Fatalf("stage upstream run.sh v2: %v", err)
