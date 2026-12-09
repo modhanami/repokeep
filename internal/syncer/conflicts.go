@@ -135,6 +135,14 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		return fmt.Errorf("remote %s has %d push URLs; refusing ambiguous conflict cleanup", repo.Remote, len(pushURLs))
 	}
 	pushURL := pushURLs[0]
+	receivePack, err := runner.ConfigGet(ctx, repo.Path, "remote."+repo.Remote+".receivepack")
+	if err != nil {
+		return fmt.Errorf("read remote.%s.receivepack: %w", repo.Remote, err)
+	}
+	uploadPack, err := runner.ConfigGet(ctx, repo.Path, "remote."+repo.Remote+".uploadpack")
+	if err != nil {
+		return fmt.Errorf("read remote.%s.uploadpack: %w", repo.Remote, err)
+	}
 	expectedCleanup := pendingConflictCleanup{
 		Branch:     conflictBranch,
 		Remote:     repo.Remote,
@@ -149,13 +157,38 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 	}
 
 	resumedCleanup := st.PendingDeleteConflict.matches(expectedCleanup)
-	resumedLegacy := false
-	if !resumedCleanup && st.PendingDeleteConflict.isLegacyForBranch(conflictBranch) {
-		fetchURL, fetchErr := runner.RemoteURL(ctx, repo.Path, repo.Remote)
-		if fetchErr == nil && fetchURL == pushURL &&
-			st.PendingDeleteConflict.matchesLegacySingleURL(conflictBranch, repo.Remote, gitexec.RemoteDestinationID(fetchURL), conflictSHA, repo.Branch) {
+	var verifiedLegacy *pendingConflictCleanup
+	if !resumedCleanup && st.PendingDeleteConflict.isLegacyV1ForBranch(conflictBranch) {
+		if !gitexec.IsHTTPOrHTTPSRemoteURL(pushURL) {
+			return fmt.Errorf("unverified legacy v1 pending cleanup record for %s; refusing to replay conflict tree or delete backup", conflictBranch)
+		}
+		expectedV1 := expectedCleanup
+		expectedV1.PushDestID = gitexec.RemoteDestinationIDLegacyV1(pushURL)
+		if st.PendingDeleteConflict.matches(expectedV1) {
+			if err := verifyBranchPublishedAtURL(ctx, runner, repo, pushURL, uploadPack); err != nil {
+				return fmt.Errorf("legacy v1 cleanup record unverified for %s: %w", conflictBranch, err)
+			}
 			resumedCleanup = true
-			resumedLegacy = true
+			copied := *st.PendingDeleteConflict
+			verifiedLegacy = &copied
+		} else {
+			return fmt.Errorf("unverified legacy v1 pending cleanup record for %s; refusing to replay conflict tree or delete backup", conflictBranch)
+		}
+	} else if !resumedCleanup && st.PendingDeleteConflict.isLegacyForBranch(conflictBranch) {
+		fetchURL, fetchErr := runner.RemoteURL(ctx, repo.Path, repo.Remote)
+		if fetchErr != nil {
+			return fmt.Errorf("resolve fetch url for legacy cleanup check on %s: %w", conflictBranch, fetchErr)
+		}
+		v2Match := st.PendingDeleteConflict.matchesLegacySingleURL(conflictBranch, repo.Remote, gitexec.RemoteDestinationID(fetchURL), conflictSHA, repo.Branch)
+		v1Match := gitexec.IsHTTPOrHTTPSRemoteURL(fetchURL) &&
+			st.PendingDeleteConflict.matchesLegacySingleURL(conflictBranch, repo.Remote, gitexec.RemoteDestinationIDLegacyV1(fetchURL), conflictSHA, repo.Branch)
+		if fetchURL == pushURL && (v2Match || v1Match) {
+			if err := verifyBranchPublishedAtURL(ctx, runner, repo, pushURL, uploadPack); err != nil {
+				return fmt.Errorf("legacy pending cleanup record unverified for %s: %w", conflictBranch, err)
+			}
+			resumedCleanup = true
+			copied := *st.PendingDeleteConflict
+			verifiedLegacy = &copied
 		} else {
 			return fmt.Errorf("unverified legacy pending cleanup record for %s; refusing to replay conflict tree or delete backup", conflictBranch)
 		}
@@ -187,7 +220,7 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		}
 		// Always confirm publication to the exact resolved push endpoint before removing backups.
 		refSpec := "refs/heads/" + repo.Branch + ":refs/heads/" + repo.Branch
-		if _, err := runner.PushRefToURL(ctx, repo.Path, pushURL, refSpec); err != nil {
+		if _, err := runner.PushRefToURL(ctx, repo.Path, pushURL, refSpec, receivePack); err != nil {
 			return fmt.Errorf("push conflict resolution: %w", err)
 		}
 		cleanupCopy := expectedCleanup
@@ -198,14 +231,14 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 		}
 	}
 
-	if err := deleteRemoteConflictBranchIfMatch(ctx, runner, repo, pushURL, conflictBranch, conflictSHA); err != nil {
+	if err := deleteRemoteConflictBranchIfMatch(ctx, runner, repo, pushURL, conflictBranch, conflictSHA, receivePack, uploadPack, resumedCleanup); err != nil {
 		return err
 	}
 	if err := runner.DeleteBranch(ctx, repo.Path, conflictBranch, true); err != nil {
 		return fmt.Errorf("delete local conflict branch %s: %w", conflictBranch, err)
 	}
 	if _, err := updatePendingState(ctx, gitDir, func(cur *pendingSyncState) {
-		if cur.PendingDeleteConflict.matches(expectedCleanup) || (resumedLegacy && cur.PendingDeleteConflict.isLegacyForBranch(conflictBranch)) {
+		if cur.PendingDeleteConflict.matches(expectedCleanup) || (verifiedLegacy != nil && cur.PendingDeleteConflict.equalsExact(*verifiedLegacy)) {
 			cur.PendingDeleteConflict = nil
 		}
 	}); err != nil {
@@ -214,8 +247,33 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 	return nil
 }
 
-func deleteRemoteConflictBranchIfMatch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, pushURL, conflictBranch, expectedSHA string) error {
-	res, err := runner.DeleteRemoteBranchIfMatchAtURL(ctx, repo.Path, pushURL, conflictBranch, expectedSHA)
+func verifyBranchPublishedAtURL(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, pushURL, uploadPack string) error {
+	localHead, err := runner.RevParseHead(ctx, repo.Path)
+	if err != nil {
+		return fmt.Errorf("resolve local HEAD on %s: %w", repo.Branch, err)
+	}
+	exists, remoteHead, _, err := runner.RemoteBranchExistsAtURL(ctx, repo.Path, pushURL, repo.Branch, uploadPack)
+	if err != nil {
+		return fmt.Errorf("check remote %s/%s: %w", repo.Remote, repo.Branch, err)
+	}
+	if !exists || remoteHead == "" {
+		return fmt.Errorf("remote branch %s/%s not found at push URL", repo.Remote, repo.Branch)
+	}
+	if remoteHead == localHead {
+		return nil
+	}
+	ok, ancErr := runner.IsAncestor(ctx, repo.Path, localHead, remoteHead)
+	if ancErr != nil {
+		return fmt.Errorf("verify publication ancestry on %s/%s: %w", repo.Remote, repo.Branch, ancErr)
+	}
+	if !ok {
+		return fmt.Errorf("local HEAD %s is not published on remote %s/%s (%s)", localHead, repo.Remote, repo.Branch, remoteHead)
+	}
+	return nil
+}
+
+func deleteRemoteConflictBranchIfMatch(ctx context.Context, runner *gitexec.Runner, repo config.RepoConfig, pushURL, conflictBranch, expectedSHA, receivePack, uploadPack string, resumedCleanup bool) error {
+	res, err := runner.DeleteRemoteBranchIfMatchAtURL(ctx, repo.Path, pushURL, conflictBranch, expectedSHA, receivePack)
 	if err == nil {
 		return nil
 	}
@@ -224,9 +282,14 @@ func deleteRemoteConflictBranchIfMatch(ctx context.Context, runner *gitexec.Runn
 		return nil
 	}
 	if !gitexec.IsNetworkError(res.Stderr) {
-		exists, remoteSHA, _, checkErr := runner.RemoteBranchExistsAtURL(ctx, repo.Path, pushURL, conflictBranch)
-		if checkErr == nil && exists && remoteSHA != expectedSHA {
-			return fmt.Errorf("remote conflict branch %s/%s changed (expected %s, got %s); keeping local backup: %w", repo.Remote, conflictBranch, expectedSHA, remoteSHA, err)
+		exists, remoteSHA, _, checkErr := runner.RemoteBranchExistsAtURL(ctx, repo.Path, pushURL, conflictBranch, uploadPack)
+		if checkErr == nil {
+			if exists && remoteSHA != expectedSHA {
+				return fmt.Errorf("remote conflict branch %s/%s changed (expected %s, got %s); keeping local backup: %w", repo.Remote, conflictBranch, expectedSHA, remoteSHA, err)
+			}
+			if !exists && resumedCleanup && strings.Contains(stderr, "stale info") {
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("delete remote conflict branch %s/%s: %w", repo.Remote, conflictBranch, err)

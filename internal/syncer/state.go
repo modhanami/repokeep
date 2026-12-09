@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/modhanami/repokeep/internal/gitexec"
@@ -39,6 +40,14 @@ func (c *pendingConflictCleanup) matches(other pendingConflictCleanup) bool {
 
 func (c *pendingConflictCleanup) isLegacyForBranch(branch string) bool {
 	return c != nil && c.Branch == branch && c.PushDestID == ""
+}
+
+func (c *pendingConflictCleanup) isLegacyV1ForBranch(branch string) bool {
+	return c != nil && c.Branch == branch && strings.HasPrefix(c.PushDestID, "sha256:")
+}
+
+func (c *pendingConflictCleanup) equalsExact(other pendingConflictCleanup) bool {
+	return c != nil && *c == other
 }
 
 func (c *pendingConflictCleanup) matchesLegacySingleURL(branch, remote, fetchDestID, branchSHA, pinnedRef string) bool {

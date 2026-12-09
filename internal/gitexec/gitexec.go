@@ -365,14 +365,24 @@ func (r *Runner) DeleteRemoteBranch(ctx context.Context, dir, remote, branch str
 }
 
 // DeleteRemoteBranchIfMatchAtURL deletes refs/heads/<branch> at pushURL only if it still points at expectedSHA.
-func (r *Runner) DeleteRemoteBranchIfMatchAtURL(ctx context.Context, dir, pushURL, branch, expectedSHA string) (Result, error) {
+func (r *Runner) DeleteRemoteBranchIfMatchAtURL(ctx context.Context, dir, pushURL, branch, expectedSHA, receivePack string) (Result, error) {
 	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedSHA)
-	return r.Run(ctx, dir, r.NetworkTimeout, "push", lease, pushURL, ":refs/heads/"+branch)
+	args := []string{"push", lease}
+	if rp := strings.TrimSpace(receivePack); rp != "" {
+		args = append(args, "--receive-pack="+rp)
+	}
+	args = append(args, pushURL, ":refs/heads/"+branch)
+	return r.Run(ctx, dir, r.NetworkTimeout, args...)
 }
 
 // PushRefToURL pushes refSpec directly to pushURL.
-func (r *Runner) PushRefToURL(ctx context.Context, dir, pushURL, refSpec string) (Result, error) {
-	return r.Run(ctx, dir, r.NetworkTimeout, "push", pushURL, refSpec)
+func (r *Runner) PushRefToURL(ctx context.Context, dir, pushURL, refSpec, receivePack string) (Result, error) {
+	args := []string{"push"}
+	if rp := strings.TrimSpace(receivePack); rp != "" {
+		args = append(args, "--receive-pack="+rp)
+	}
+	args = append(args, pushURL, refSpec)
+	return r.Run(ctx, dir, r.NetworkTimeout, args...)
 }
 
 // BranchCommitSummary returns a one-line date + subject summary for branch.
@@ -653,6 +663,18 @@ func (r *Runner) MergeFastForward(ctx context.Context, dir, targetRev string) (R
 	return r.Run(ctx, dir, r.LocalTimeout, "merge", "--ff-only", targetRev)
 }
 
+// MergeBase returns the common ancestor commit of revA and revB if one exists.
+func (r *Runner) MergeBase(ctx context.Context, dir, revA, revB string) (string, bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-base", revA, revB)
+	if err == nil {
+		return strings.TrimSpace(res.Stdout), true, nil
+	}
+	if res.ExitCode == 1 {
+		return "", false, nil
+	}
+	return "", false, err
+}
+
 // MergeBaseForkPoint resolves the fork point between trackingRef's reflog and headRef.
 func (r *Runner) MergeBaseForkPoint(ctx context.Context, dir, trackingRef, headRef string) (string, bool, error) {
 	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-base", "--fork-point", trackingRef, headRef)
@@ -665,6 +687,32 @@ func (r *Runner) MergeBaseForkPoint(ctx context.Context, dir, trackingRef, headR
 	return "", false, err
 }
 
+// CherryEntry represents one commit reported by git cherry ("+" unapplied, "-" integrated).
+type CherryEntry struct {
+	Symbol string
+	SHA    string
+}
+
+// Cherry runs `git cherry <upstream> <head> [limit]` to detect patches already applied upstream.
+func (r *Runner) Cherry(ctx context.Context, dir, upstream, head, limit string) ([]CherryEntry, error) {
+	args := []string{"cherry", upstream, head}
+	if strings.TrimSpace(limit) != "" {
+		args = append(args, limit)
+	}
+	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []CherryEntry
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[0] == "+" || fields[0] == "-") {
+			out = append(out, CherryEntry{Symbol: fields[0], SHA: fields[1]})
+		}
+	}
+	return out, nil
+}
+
 // RebaseOnto replays commits after upstreamRev onto ontoRev without fetching.
 func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", "--onto", ontoRev, upstreamRev)
@@ -673,6 +721,43 @@ func (r *Runner) RebaseOnto(ctx context.Context, dir, ontoRev, upstreamRev strin
 // Rebase runs `git rebase <upstream>` locally without fetching.
 func (r *Runner) Rebase(ctx context.Context, dir, upstream string) (Result, error) {
 	return r.Run(ctx, dir, r.LocalTimeout, "rebase", upstream)
+}
+
+// CheckoutDetached switches HEAD directly to a detached commit without modifying branch refs.
+func (r *Runner) CheckoutDetached(ctx context.Context, dir, rev string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "checkout", "--detach", rev)
+	return err
+}
+
+// CherryPick replays the listed commits onto the current HEAD.
+func (r *Runner) CherryPick(ctx context.Context, dir string, commits ...string) (Result, error) {
+	if len(commits) == 0 {
+		return Result{}, nil
+	}
+	args := append([]string{"cherry-pick"}, commits...)
+	return r.Run(ctx, dir, r.LocalTimeout, args...)
+}
+
+// CherryPickAbort aborts an in-progress cherry-pick or sequencer operation.
+func (r *Runner) CherryPickAbort(ctx context.Context, dir string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "cherry-pick", "--abort")
+	return err
+}
+
+// CheckoutBranch checks out an existing local branch.
+func (r *Runner) CheckoutBranch(ctx context.Context, dir, branch string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "checkout", branch)
+	return err
+}
+
+// UpdateRef atomically updates refName to newSHA, optionally requiring current value oldSHA.
+func (r *Runner) UpdateRef(ctx context.Context, dir, refName, newSHA, oldSHA string) error {
+	args := []string{"update-ref", refName, newSHA}
+	if oldSHA != "" {
+		args = append(args, oldSHA)
+	}
+	_, err := r.Run(ctx, dir, r.LocalTimeout, args...)
+	return err
 }
 
 // InitUnbornBranch creates branch at targetRev only if refs/heads/<branch> does not yet exist.
@@ -746,13 +831,67 @@ func (r *Runner) RemotePushURLs(ctx context.Context, dir, remote string) ([]stri
 	return urls, nil
 }
 
-// RemoteDestinationID returns a credential-free SHA-256 identifier for a Git remote URL.
-// It strips HTTP/HTTPS userinfo/query/fragment and SSH passwords while keeping SSH usernames.
-func RemoteDestinationID(rawURL string) string {
+func isSCPStyleRemote(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "://") {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
+		return false
+	}
+	if len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		return false
+	}
+	if at := strings.IndexByte(s, '@'); at != -1 {
+		if strings.ContainsAny(s[:at], `/\`) {
+			return false
+		}
+		rest := s[at+1:]
+		hostColon := strings.IndexByte(rest, ':')
+		if hostColon <= 0 {
+			return false
+		}
+		return !strings.ContainsAny(rest[:hostColon], `/\`)
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	return !strings.ContainsAny(s[:colon], `/\`)
+}
+
+// IsSSHRemoteURL reports whether rawURL uses an SSH scheme or SCP-style remote syntax.
+func IsSSHRemoteURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(parsed.Scheme, "ssh") || strings.EqualFold(parsed.Scheme, "git+ssh")
+	}
+	return isSCPStyleRemote(trimmed)
+}
+
+// IsHTTPOrHTTPSRemoteURL reports whether rawURL uses an http or https URL scheme.
+func IsHTTPOrHTTPSRemoteURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.Contains(trimmed, "://") {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")
+}
+
+func normalizeDestinationURL(rawURL string, keepSSHUser bool) string {
 	sanitized := strings.TrimSpace(rawURL)
 	if strings.Contains(sanitized, "://") {
 		if parsed, err := url.Parse(sanitized); err == nil && parsed.Scheme != "" {
-			if strings.EqualFold(parsed.Scheme, "ssh") || strings.EqualFold(parsed.Scheme, "git+ssh") {
+			isSSH := strings.EqualFold(parsed.Scheme, "ssh") || strings.EqualFold(parsed.Scheme, "git+ssh")
+			if keepSSHUser && isSSH {
 				if parsed.User != nil {
 					if u := parsed.User.Username(); u != "" {
 						parsed.User = url.User(u)
@@ -767,31 +906,47 @@ func RemoteDestinationID(rawURL string) string {
 			parsed.Fragment = ""
 			sanitized = parsed.String()
 		}
-	} else {
-		isWinDrive := len(sanitized) >= 2 && sanitized[1] == ':' && ((sanitized[0] >= 'a' && sanitized[0] <= 'z') || (sanitized[0] >= 'A' && sanitized[0] <= 'Z'))
-		if !isWinDrive {
-			colon := strings.IndexByte(sanitized, ':')
-			at := strings.IndexByte(sanitized, '@')
-			if at != -1 {
-				if pwdColon := strings.IndexByte(sanitized[:at], ':'); pwdColon != -1 && (colon == -1 || pwdColon < at) {
-					sanitized = sanitized[:pwdColon] + sanitized[at:]
-				}
+		parsed, err := url.Parse(sanitized)
+		hasPwd := parsed != nil && parsed.User != nil && func() bool { _, has := parsed.User.Password(); return has }()
+		isSSH := parsed != nil && (strings.EqualFold(parsed.Scheme, "ssh") || strings.EqualFold(parsed.Scheme, "git+ssh"))
+		if err != nil || hasPwd || !(keepSSHUser && isSSH) {
+			sanitized = redactURLCredentials(sanitized)
+		}
+		return sanitized
+	}
+	if keepSSHUser && isSCPStyleRemote(sanitized) {
+		if at := strings.IndexByte(sanitized, '@'); at != -1 {
+			if pwdColon := strings.IndexByte(sanitized[:at], ':'); pwdColon != -1 {
+				sanitized = sanitized[:pwdColon] + sanitized[at:]
 			}
 		}
 	}
-	if strings.Contains(sanitized, "://") {
-		parsed, err := url.Parse(sanitized)
-		if err != nil || (parsed.User != nil && func() bool { _, has := parsed.User.Password(); return has }()) || !strings.EqualFold(parsed.Scheme, "ssh") && !strings.EqualFold(parsed.Scheme, "git+ssh") {
-			sanitized = redactURLCredentials(sanitized)
-		}
-	}
+	return sanitized
+}
+
+// RemoteDestinationID returns a versioned credential-free SHA-256 identifier for a Git remote URL.
+// It strips HTTP/HTTPS userinfo/query/fragment and SSH passwords while keeping SSH usernames.
+func RemoteDestinationID(rawURL string) string {
+	sanitized := normalizeDestinationURL(rawURL, true)
+	sum := sha256.Sum256([]byte(sanitized))
+	return "v2:sha256:" + hex.EncodeToString(sum[:])
+}
+
+// RemoteDestinationIDLegacyV1 returns the unversioned Round 4 userless destination identifier.
+func RemoteDestinationIDLegacyV1(rawURL string) string {
+	sanitized := normalizeDestinationURL(rawURL, false)
 	sum := sha256.Sum256([]byte(sanitized))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // RemoteBranchExistsAtURL queries a specific remote URL without modifying local refs.
-func (r *Runner) RemoteBranchExistsAtURL(ctx context.Context, dir, remoteURL, branch string) (bool, string, Result, error) {
-	res, err := r.Run(ctx, dir, r.NetworkTimeout, "ls-remote", "--heads", remoteURL, "refs/heads/"+branch)
+func (r *Runner) RemoteBranchExistsAtURL(ctx context.Context, dir, remoteURL, branch, uploadPack string) (bool, string, Result, error) {
+	args := []string{"ls-remote", "--heads"}
+	if up := strings.TrimSpace(uploadPack); up != "" {
+		args = append(args, "--upload-pack="+up)
+	}
+	args = append(args, remoteURL, "refs/heads/"+branch)
+	res, err := r.Run(ctx, dir, r.NetworkTimeout, args...)
 	if err != nil {
 		return false, "", res, err
 	}
@@ -827,9 +982,9 @@ func (r *Runner) CreateBranchAt(ctx context.Context, dir, name, startPoint strin
 	return err
 }
 
-// LocalBranchExists reports whether refs/heads/<branch> exists locally.
-func (r *Runner) LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
-	res, err := r.Run(ctx, dir, r.LocalTimeout, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+// RefExists reports whether the exact full ref name exists locally.
+func (r *Runner) RefExists(ctx context.Context, dir, ref string) (bool, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "show-ref", "--verify", "--quiet", ref)
 	if err == nil {
 		return true, nil
 	}
@@ -837,6 +992,11 @@ func (r *Runner) LocalBranchExists(ctx context.Context, dir, branch string) (boo
 		return false, nil
 	}
 	return false, err
+}
+
+// LocalBranchExists reports whether refs/heads/<branch> exists locally.
+func (r *Runner) LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
+	return r.RefExists(ctx, dir, "refs/heads/"+branch)
 }
 
 // RemoteBranchExists queries the remote without modifying local refs.
@@ -1022,6 +1182,12 @@ func removeAllWritable(root string) error {
 // ResetHard resets the current branch to ref.
 func (r *Runner) ResetHard(ctx context.Context, dir, ref string) error {
 	_, err := r.Run(ctx, dir, r.LocalTimeout, "reset", "--hard", ref)
+	return err
+}
+
+// ResetKeep resets HEAD and index to ref while failing if local worktree changes would be overwritten.
+func (r *Runner) ResetKeep(ctx context.Context, dir, ref string) error {
+	_, err := r.Run(ctx, dir, r.LocalTimeout, "reset", "--keep", ref)
 	return err
 }
 

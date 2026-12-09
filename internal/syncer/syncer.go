@@ -47,6 +47,7 @@ type SyncReport struct {
 	WouldPushCommits int       `json:"would_push_commits,omitempty"`
 	HooksRun         []string  `json:"hooks_run,omitempty"`
 	WouldRunHooks    []string  `json:"would_run_hooks,omitempty"`
+	Warnings         []string  `json:"warnings,omitempty"`
 	CompletedAt      time.Time `json:"completed_at"`
 }
 
@@ -111,7 +112,7 @@ func (s *Syncer) lockRepo(ctx context.Context, path string) func() {
 }
 
 // SyncOnce executes one full sync cycle for repo.
-func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg config.Config) (SyncReport, error) {
+func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg config.Config) (report SyncReport, retErr error) {
 	unlock := s.lockRepo(ctx, repo.Path)
 	defer unlock()
 
@@ -122,17 +123,18 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 
 	effCfg, autoLFS, _, effErr := cfg.ResolveEffective(repo)
 	if effErr != nil {
-		return SyncReport{
+		report = SyncReport{
 			RepoPath:    repo.Path,
 			SyncMode:    normalizeSyncMode(cfg.EffectiveFor(repo).SyncMode),
 			State:       StateNeedsAttention,
 			Message:     fmt.Sprintf("invalid %s: %v", config.RepoConfigFileName, effErr),
 			CompletedAt: nowFn(),
-		}, effErr
+		}
+		return report, effErr
 	}
 	mode := normalizeSyncMode(effCfg.SyncMode)
 
-	report := SyncReport{
+	report = SyncReport{
 		RepoPath:    repo.Path,
 		SyncMode:    mode,
 		State:       StateSynced,
@@ -309,7 +311,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		}
 		fetchID := newAttemptID()
 		fetchRef := "refs/repokeep/fetch/" + fetchID
-		defer s.cleanupFetchRef(repo.Path, fetchRef)
+		defer s.cleanupFetchRef(repo.Path, fetchRef, &report)
 		if res, err := s.Git.FetchToRef(ctx, repo.Path, repo.Remote, repo.Branch, fetchRef); err != nil {
 			if gitexec.IsNetworkError(res.Stderr) {
 				report.State = StateOffline
@@ -416,10 +418,19 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 		return report, nil
 	}
 
-	// Step 4: Fetch remote into attempt-specific ref so concurrent fetches cannot hijack targetHead.
+	// Step 4: Capture pre-fetch fork point before updating remote-tracking reflog, then fetch into attempt ref.
+	trackingRef := "refs/remotes/" + repo.Remote + "/" + repo.Branch
+	var preFetchForkPoint string
+	var hasPreFetchForkPoint bool
+	var preFetchForkErr error
+	if hasTrackingRef, trErr := s.Git.RefExists(ctx, repo.Path, trackingRef); trErr != nil {
+		preFetchForkErr = trErr
+	} else if hasTrackingRef {
+		preFetchForkPoint, hasPreFetchForkPoint, preFetchForkErr = s.Git.MergeBaseForkPoint(ctx, repo.Path, trackingRef, "HEAD")
+	}
 	fetchID := newAttemptID()
 	fetchRef := "refs/repokeep/fetch/" + fetchID
-	defer s.cleanupFetchRef(repo.Path, fetchRef)
+	defer s.cleanupFetchRef(repo.Path, fetchRef, &report)
 	if res, err := s.Git.FetchToRef(ctx, repo.Path, repo.Remote, repo.Branch, fetchRef); err != nil {
 		if gitexec.IsNetworkError(res.Stderr) {
 			report.State = StateOffline
@@ -518,65 +529,20 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 					return report, err
 				}
 			} else {
-				forkPoint, hasForkPoint, fpErr := s.Git.MergeBaseForkPoint(ctx, repo.Path, "refs/remotes/"+repo.Remote+"/"+repo.Branch, "HEAD")
-				if fpErr != nil {
-					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-						fpErr = errors.Join(fpErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-					}
-					report.State = StateNeedsAttention
-					report.Message = "failed to compute rebase fork point"
-					return report, fpErr
-				}
-				var rErr error
-				if hasForkPoint && forkPoint != "" {
-					_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, forkPoint)
-				} else {
-					_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
-				}
+				wasConflict, rErr := s.applyRebaseSkippingIntegrated(ctx, repo, prePullHead, targetHead, preFetchForkPoint, hasPreFetchForkPoint, preFetchForkErr)
 				if rErr != nil {
-					recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
-					op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
-					if opErr != nil {
-						recCancel()
-						report.State = StateNeedsAttention
-						report.Message = "failed to inspect pull state"
-						return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", rErr, opErr)
-					}
-					if ctx.Err() != nil {
-						if op == "rebase" {
-							if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
-								rErr = errors.Join(rErr, fmt.Errorf("abort canceled rebase: %w", abortErr))
-							}
-						}
-						recCancel()
-						if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-							rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-						}
-						report.State = StateNeedsAttention
-						report.Message = "pull_only: pull canceled"
-						return report, rErr
-					}
-					if op != "rebase" {
-						recCancel()
-						if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-							rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-						}
-						report.State = StateNeedsAttention
-						report.Message = "pull_only: pull failed"
-						return report, rErr
-					}
-					abortErr := s.Git.RebaseAbort(recCtx, repo.Path)
-					recCancel()
-					if abortErr != nil {
-						report.State = StateNeedsAttention
-						report.Message = "pull_only: rebase abort failed"
-						return report, fmt.Errorf("pull_only rebase failed (%v) and rebase --abort failed: %w", rErr, abortErr)
-					}
 					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
 						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
 					}
 					report.State = StateNeedsAttention
-					report.Message = "pull_only: local commits diverge from remote"
+					switch {
+					case ctx.Err() != nil:
+						report.Message = "pull_only: pull canceled"
+					case wasConflict:
+						report.Message = "pull_only: local commits diverge from remote"
+					default:
+						report.Message = "pull_only: pull failed"
+					}
 					return report, rErr
 				}
 			}
@@ -681,63 +647,21 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				return report, err
 			}
 		} else {
-			forkPoint, hasForkPoint, fpErr := s.Git.MergeBaseForkPoint(ctx, repo.Path, "refs/remotes/"+repo.Remote+"/"+repo.Branch, "HEAD")
-			if fpErr != nil {
-				if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-					fpErr = errors.Join(fpErr, fmt.Errorf("reconcile pull intent: %w", recErr))
-				}
-				report.State = StateNeedsAttention
-				report.Message = "failed to compute rebase fork point"
-				return report, fpErr
-			}
-			var rErr error
-			if hasForkPoint && forkPoint != "" {
-				_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, forkPoint)
-			} else {
-				_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
-			}
+			wasConflict, rErr := s.applyRebaseSkippingIntegrated(ctx, repo, prePullHead, targetHead, preFetchForkPoint, hasPreFetchForkPoint, preFetchForkErr)
 			if rErr != nil {
-				recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
-				op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
-				if opErr != nil {
-					recCancel()
-					report.State = StateNeedsAttention
-					report.Message = "failed to inspect pull state"
-					return report, fmt.Errorf("pull failed (%v) and state inspection failed: %w", rErr, opErr)
-				}
-				if ctx.Err() != nil {
-					if op == "rebase" {
-						if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
-							rErr = errors.Join(rErr, fmt.Errorf("abort canceled rebase: %w", abortErr))
-						}
-					}
-					recCancel()
+				if !wasConflict {
 					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
 						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
 					}
 					report.State = StateNeedsAttention
-					report.Message = "pull canceled"
-					return report, rErr
-				}
-				if op != "rebase" {
-					recCancel()
-					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, attemptID, prePullHead, targetHead, wantPostPull); recErr != nil {
-						rErr = errors.Join(rErr, fmt.Errorf("reconcile pull intent: %w", recErr))
+					if ctx.Err() != nil {
+						report.Message = "pull canceled"
+					} else {
+						report.Message = "pull failed (worktree preserved)"
 					}
-					// Do NOT enter conflict fallback or reset --hard when no rebase started
-					// (e.g. rebase refused dirty worktree containing skipped oversized tracked edits).
-					report.State = StateNeedsAttention
-					report.Message = "pull failed (worktree preserved)"
 					return report, rErr
 				}
-				// Rebase conflict: abort back to prePullHead, verify clean worktree, preserve local work on conflict branch, then fast-forward.
-				abortErr := s.Git.RebaseAbort(recCtx, repo.Path)
-				recCancel()
-				if abortErr != nil {
-					report.State = StateNeedsAttention
-					report.Message = "rebase conflict: rebase --abort failed"
-					return report, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", rErr, abortErr)
-				}
+				// Rebase/cherry-pick conflict: abort already restored prePullHead, verify clean worktree, preserve local work on conflict branch, then advance safely.
 				if dirtyAfterAbort, stErr := s.Git.StatusPaths(ctx, repo.Path); stErr != nil {
 					report.State = StateNeedsAttention
 					report.Message = "rebase conflict: failed to inspect worktree after abort"
@@ -783,7 +707,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, repo config.RepoConfig, cfg confi
 				} else {
 					pending = st
 				}
-				if rErr := s.Git.ResetHard(ctx, repo.Path, targetHead); rErr != nil {
+				if rErr := s.Git.ResetKeep(ctx, repo.Path, targetHead); rErr != nil {
 					if recErr := s.reconcilePullAttemptOnError(repo.Path, gitDir, &pending, resetAttemptID, prePullHead, targetHead, false); recErr != nil {
 						rErr = errors.Join(rErr, fmt.Errorf("reconcile reset intent: %w", recErr))
 					}
@@ -1106,13 +1030,143 @@ func (s *Syncer) localTimeout() time.Duration {
 	return 10 * time.Second
 }
 
-func (s *Syncer) cleanupFetchRef(repoDir, fetchRef string) {
+func (s *Syncer) cleanupFetchRef(repoDir, fetchRef string, report *SyncReport) {
 	if fetchRef == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.localTimeout())
 	defer cancel()
-	_ = s.Git.DeleteRef(ctx, repoDir, fetchRef)
+	if err := s.Git.DeleteRef(ctx, repoDir, fetchRef); err != nil && report != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("cleanup temporary fetch ref %s: %v", fetchRef, err))
+	}
+}
+
+// applyRebaseSkippingIntegrated replays local commits onto targetHead using the pre-fetch fork point
+// and `git cherry` so already-integrated local patches on rewritten remotes are skipped cleanly.
+// On conflict it aborts back to prePullHead and returns wasConflict=true; all other failures return wasConflict=false.
+func (s *Syncer) applyRebaseSkippingIntegrated(ctx context.Context, repo config.RepoConfig, prePullHead, targetHead, preFetchForkPoint string, hasPreFetchForkPoint bool, preFetchForkErr error) (bool, error) {
+	if preFetchForkErr != nil {
+		return false, fmt.Errorf("compute pre-fetch fork point: %w", preFetchForkErr)
+	}
+	mb, hasMB, mbErr := s.Git.MergeBase(ctx, repo.Path, targetHead, "HEAD")
+	if mbErr != nil {
+		return false, fmt.Errorf("compute merge base: %w", mbErr)
+	}
+	replayBase := ""
+	if hasPreFetchForkPoint && preFetchForkPoint != "" {
+		replayBase = preFetchForkPoint
+		if hasMB && mb != "" && mb != preFetchForkPoint {
+			isAnc, ancErr := s.Git.IsAncestor(ctx, repo.Path, preFetchForkPoint, mb)
+			if ancErr != nil {
+				return false, fmt.Errorf("compare fork point with merge base: %w", ancErr)
+			}
+			if isAnc {
+				replayBase = mb
+			}
+		}
+	} else if hasMB && mb != "" {
+		replayBase = mb
+	}
+
+	if replayBase != "" {
+		entries, err := s.Git.Cherry(ctx, repo.Path, targetHead, "HEAD", replayBase)
+		if err != nil {
+			return false, fmt.Errorf("inspect integrated patches via git cherry: %w", err)
+		}
+		var toReplay []string
+		skipped := 0
+		for _, e := range entries {
+			switch e.Symbol {
+			case "+":
+				toReplay = append(toReplay, e.SHA)
+			case "-":
+				skipped++
+			}
+		}
+		if skipped > 0 {
+			if len(toReplay) == 0 {
+				if err := s.Git.ResetKeep(ctx, repo.Path, targetHead); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+			if err := s.Git.CheckoutDetached(ctx, repo.Path, targetHead); err != nil {
+				return false, err
+			}
+			restoreBranch := func(cause error) error {
+				recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
+				defer recCancel()
+				if coErr := s.Git.CheckoutBranch(recCtx, repo.Path, repo.Branch); coErr != nil {
+					return fmt.Errorf("%w (and restore branch %s failed: %v)", cause, repo.Branch, coErr)
+				}
+				return cause
+			}
+			if _, cpErr := s.Git.CherryPick(ctx, repo.Path, toReplay...); cpErr != nil {
+				recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
+				op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
+				if opErr != nil {
+					recCancel()
+					return false, fmt.Errorf("cherry-pick failed (%v) and state inspection failed: %w", cpErr, opErr)
+				}
+				inConflict := ctx.Err() == nil && (op == "cherry-pick" || op == "sequencer")
+				if op == "cherry-pick" || op == "sequencer" {
+					if abortErr := s.Git.CherryPickAbort(recCtx, repo.Path); abortErr != nil {
+						recCancel()
+						return false, fmt.Errorf("cherry-pick failed (%v) and abort failed: %w", cpErr, abortErr)
+					}
+				}
+				coErr := s.Git.CheckoutBranch(recCtx, repo.Path, repo.Branch)
+				recCancel()
+				if coErr != nil {
+					return false, fmt.Errorf("cherry-pick failed (%v) and restore branch %s failed: %w", cpErr, repo.Branch, coErr)
+				}
+				return inConflict, cpErr
+			}
+			newHead, err := s.Git.RevParseHead(ctx, repo.Path)
+			if err != nil {
+				return false, restoreBranch(err)
+			}
+			if err := s.Git.UpdateRef(ctx, repo.Path, "refs/heads/"+repo.Branch, newHead, prePullHead); err != nil {
+				return false, restoreBranch(err)
+			}
+			if err := s.Git.CheckoutBranch(ctx, repo.Path, repo.Branch); err != nil {
+				return false, restoreBranch(err)
+			}
+			return false, nil
+		}
+	}
+
+	var rErr error
+	if replayBase != "" {
+		_, rErr = s.Git.RebaseOnto(ctx, repo.Path, targetHead, replayBase)
+	} else {
+		_, rErr = s.Git.Rebase(ctx, repo.Path, targetHead)
+	}
+	if rErr == nil {
+		return false, nil
+	}
+
+	recCtx, recCancel := context.WithTimeout(context.Background(), s.localTimeout())
+	defer recCancel()
+	op, opErr := s.Git.InProgressOperation(recCtx, repo.Path)
+	if opErr != nil {
+		return false, fmt.Errorf("rebase failed (%v) and state inspection failed: %w", rErr, opErr)
+	}
+	if ctx.Err() != nil {
+		if op == "rebase" {
+			if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
+				rErr = errors.Join(rErr, fmt.Errorf("abort canceled rebase: %w", abortErr))
+			}
+		}
+		return false, rErr
+	}
+	if op != "rebase" {
+		return false, rErr
+	}
+	if abortErr := s.Git.RebaseAbort(recCtx, repo.Path); abortErr != nil {
+		return false, fmt.Errorf("rebase conflict (%v) and rebase --abort failed: %w", rErr, abortErr)
+	}
+	return true, rErr
 }
 
 func (s *Syncer) reconcilePullAttempt(ctx context.Context, repoDir, gitDir string, pending *pendingSyncState, attemptID, fromHead, targetHead string, wantPostPull bool) error {
