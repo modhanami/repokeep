@@ -787,13 +787,27 @@ func (r *Runner) patchIDsFromDiff(ctx context.Context, dir string, diffBytes []b
 	return ids, nil
 }
 
-// CommitPatchID returns the stable patch-id of commitSHA (or its inverse patch when reverse is true).
+// CommitParents returns the parent commit OIDs of sha (empty for root commits, >1 for merges).
+func (r *Runner) CommitParents(ctx context.Context, dir, sha string) ([]string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "rev-list", "--parents", "-n", "1", sha)
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Fields(res.Stdout)
+	if len(fields) <= 1 {
+		return nil, nil
+	}
+	return fields[1:], nil
+}
+
+// CommitPatchID returns the stable patch-id of commitSHA (or its inverse patch via swapped operands when reverse is true).
 func (r *Runner) CommitPatchID(ctx context.Context, dir, commitSHA string, reverse bool) (string, error) {
 	args := []string{"diff", "--binary"}
 	if reverse {
-		args = append(args, "-R")
+		args = append(args, commitSHA, commitSHA+"^")
+	} else {
+		args = append(args, commitSHA+"^", commitSHA)
 	}
-	args = append(args, commitSHA+"^", commitSHA)
 	diffRes, err := r.Run(ctx, dir, r.LocalTimeout, args...)
 	if err != nil {
 		return "", err
@@ -842,7 +856,9 @@ func (r *Runner) DiffPathsEqual(ctx context.Context, dir, revA, revB string, pat
 		return true, nil
 	}
 	args := []string{"diff", "--quiet", revA, revB, "--"}
-	args = append(args, paths...)
+	for _, p := range paths {
+		args = append(args, ":(top,literal)"+p)
+	}
 	res, err := r.Run(ctx, dir, r.LocalTimeout, args...)
 	if err == nil {
 		return true, nil
@@ -851,6 +867,20 @@ func (r *Runner) DiffPathsEqual(ctx context.Context, dir, revA, revB string, pat
 		return false, nil
 	}
 	return false, err
+}
+
+// MergeTreeCheck performs an in-memory 3-way tree merge of theirsRev onto oursRev using baseRev.
+// Returns clean=true and the resulting tree OID when merge succeeds, clean=false on conflict, or an error.
+func (r *Runner) MergeTreeCheck(ctx context.Context, dir, baseRev, oursRev, theirsRev string) (bool, string, error) {
+	res, err := r.Run(ctx, dir, r.LocalTimeout, "merge-tree", "--write-tree", "--merge-base="+baseRev, oursRev, theirsRev)
+	if err == nil {
+		firstLine := strings.TrimSpace(strings.SplitN(res.Stdout, "\n", 2)[0])
+		return true, firstLine, nil
+	}
+	if res.ExitCode == 1 {
+		return false, "", nil
+	}
+	return false, "", err
 }
 
 func isValidHexSHA(s string) bool {
@@ -898,21 +928,28 @@ func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamR
 		": > \"$tmp\" || exit 1\n" +
 		"while IFS= read -r line || [ -n \"$line\" ]; do\n" +
 		"  drop=0\n" +
+		"  rest=\"\"\n" +
 		"  case \"$line\" in\n" +
 		"    \"pick \"*)\n" +
-		"      set -- $line\n" +
-		"      sha=$(printf '%s' \"$2\" | tr '[:upper:]' '[:lower:]')\n" +
-		"      if [ \"${#sha}\" -ge 7 ]; then\n" +
-		"        for full in " + dropList + "; do\n" +
-		"          case \"$full\" in\n" +
-		"            \"$sha\"*) drop=1; break ;;\n" +
-		"          esac\n" +
-		"        done\n" +
-		"      fi\n" +
+		"      rest=\"${line#pick }\"\n" +
+		"      ;;\n" +
+		"    \"p \"*)\n" +
+		"      rest=\"${line#p }\"\n" +
 		"      ;;\n" +
 		"  esac\n" +
+		"  if [ -n \"$rest\" ]; then\n" +
+		"    set -- $line\n" +
+		"    sha=$(printf '%s' \"$2\" | tr '[:upper:]' '[:lower:]')\n" +
+		"    if [ \"${#sha}\" -ge 7 ]; then\n" +
+		"      for full in " + dropList + "; do\n" +
+		"        case \"$full\" in\n" +
+		"          \"$sha\"*) drop=1; break ;;\n" +
+		"        esac\n" +
+		"      done\n" +
+		"    fi\n" +
+		"  fi\n" +
 		"  if [ \"$drop\" -eq 1 ]; then\n" +
-		"    printf 'drop %s\\n' \"${line#pick }\" >> \"$tmp\" || exit 1\n" +
+		"    printf 'drop %s\\n' \"$rest\" >> \"$tmp\" || exit 1\n" +
 		"  else\n" +
 		"    printf '%s\\n' \"$line\" >> \"$tmp\" || exit 1\n" +
 		"  fi\n" +
@@ -927,7 +964,11 @@ func (r *Runner) RebaseOntoDropping(ctx context.Context, dir, ontoRev, upstreamR
 	}
 	escapedPath := strings.ReplaceAll(filepath.ToSlash(seqPath), "'", `'\''`)
 	editorCmd := fmt.Sprintf("sh '%s'", escapedPath)
-	return r.Run(ctx, dir, r.LocalTimeout, "-c", "sequence.editor="+editorCmd, "rebase", "-i", "--onto", ontoRev, upstreamRev)
+	return r.Run(ctx, dir, r.LocalTimeout,
+		"-c", "rebase.abbreviateCommands=false",
+		"-c", "core.abbrev=40",
+		"-c", "sequence.editor="+editorCmd,
+		"rebase", "-i", "--onto", ontoRev, upstreamRev)
 }
 
 // Rebase runs `git rebase <upstream>` locally without fetching.

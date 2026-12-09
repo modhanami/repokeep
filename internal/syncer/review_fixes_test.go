@@ -1030,7 +1030,7 @@ func TestReviewFixesSyncer(t *testing.T) {
 	})
 
 	t.Run("ResumedDeleteAlreadyGone", func(t *testing.T) {
-		bareDir, _, cloneB, r := setupTwoClones(t)
+		bareDir, cloneA, cloneB, r := setupTwoClones(t)
 		repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
 		conflictBranch := "sync-conflict/gone"
 		if err := r.CreateBranch(ctx, cloneB, conflictBranch); err != nil {
@@ -1103,10 +1103,51 @@ func TestReviewFixesSyncer(t *testing.T) {
 			t.Fatalf("unset uploadpack.hideRefs: %v", err)
 		}
 
-		// Genuine out-of-band remote deletion with RemoteDeleted==false recovers via absence-conditioned lease probe.
+		// Force-replacing origin/main without conflictBranch tree causes even exact v3 resume to refuse deleting local backup.
 		if err := r.DeleteRef(ctx, bareDir, "refs/heads/"+conflictBranch); err != nil {
 			t.Fatalf("delete bare conflict ref: %v", err)
 		}
+		if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "checkout", "--orphan", "replacement"); err != nil {
+			t.Fatalf("create orphan replacement: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte("withdrawn\n"), 0o644); err != nil {
+			t.Fatalf("write withdrawn: %v", err)
+		}
+		if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+			t.Fatalf("stage withdrawn: %v", err)
+		}
+		if err := r.Commit(ctx, cloneA, "withdrawn root"); err != nil {
+			t.Fatalf("commit withdrawn: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "replacement:main"); err != nil {
+			t.Fatalf("force-push replacement: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "fetch", "origin", "main"); err != nil {
+			t.Fatalf("fetch replacement: %v", err)
+		}
+		if err := r.ResetHard(ctx, cloneB, "origin/main"); err != nil {
+			t.Fatalf("reset cloneB to replacement: %v", err)
+		}
+		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err == nil {
+			t.Fatal("expected exact v3 resume to refuse cleanup when resolved tree was withdrawn from pinned branch")
+		}
+		if exists, err := r.LocalBranchExists(ctx, cloneB, conflictBranch); err != nil || !exists {
+			t.Fatalf("expected local conflict backup preserved after withdrawn resolution (exists=%v err=%v)", exists, err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.LocalTimeout, "checkout", "main"); err != nil {
+			t.Fatalf("checkout main on cloneA: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main:main"); err != nil {
+			t.Fatalf("restore origin/main: %v", err)
+		}
+		if _, err := r.Run(ctx, cloneB, r.NetworkTimeout, "fetch", "origin", "main"); err != nil {
+			t.Fatalf("fetch restored origin/main: %v", err)
+		}
+		if err := r.ResetHard(ctx, cloneB, "origin/main"); err != nil {
+			t.Fatalf("reset cloneB to restored main: %v", err)
+		}
+
+		// Genuine out-of-band remote deletion with RemoteDeleted==false and valid publication recovers via absence-conditioned lease probe.
 		if err := ResolveKeepLocal(ctx, r, repoB, conflictBranch); err != nil {
 			t.Fatalf("expected absence-conditioned lease retry to complete when remote branch is genuinely gone: %v", err)
 		}
@@ -1479,6 +1520,303 @@ func TestReviewFixesSyncer(t *testing.T) {
 			}
 			if postHeadB != preHeadB {
 				t.Fatalf("expected HEAD unchanged (%s) after pre-rebase veto, got %s", preHeadB, postHeadB)
+			}
+		})
+
+		t.Run("CombinedUndoSameFileKept", func(t *testing.T) {
+			_, cloneA, cloneB, r := setupTwoClones(t)
+			sA := New(r)
+			sB := New(r)
+			cfg := config.DefaultConfig()
+			repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+			repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+			baseDoc := "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\norig\n"
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte(baseDoc), 0o644); err != nil {
+				t.Fatalf("write base doc: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A0: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A (B): %v", err)
+			}
+			if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+				t.Fatalf("sync B (B): %v", err)
+			}
+
+			localDoc := "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nlocal1\n"
+			if err := os.WriteFile(filepath.Join(cloneB, "doc.txt"), []byte(localDoc), 0o644); err != nil {
+				t.Fatalf("write local doc: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "doc.txt"); err != nil {
+				t.Fatalf("stage local doc: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1"); err != nil {
+				t.Fatalf("commit L1: %v", err)
+			}
+
+			// Upstream resets back to A, applies L1', then commits a combined undo of line9 + edit on line1.
+			if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+				t.Fatalf("reset cloneA to A: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte(localDoc), 0o644); err != nil {
+				t.Fatalf("write L1' doc: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+				t.Fatalf("stage L1' doc: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream L1 prime"); err != nil {
+				t.Fatalf("commit L1': %v", err)
+			}
+			combinedUndo := "other1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\norig\n"
+			if err := os.WriteFile(filepath.Join(cloneA, "doc.txt"), []byte(combinedUndo), 0o644); err != nil {
+				t.Fatalf("write combined undo doc: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "doc.txt"); err != nil {
+				t.Fatalf("stage combined undo: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "undo line9 + edit line1"); err != nil {
+				t.Fatalf("commit combined undo: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+				t.Fatalf("force push combined undo: %v", err)
+			}
+
+			rep, err := sB.SyncOnce(ctx, repoB, cfg)
+			if err != nil || rep.State != StateSynced || rep.ConflictBranch != "" {
+				t.Fatalf("SyncOnce failed on combined undo: rep=%+v err=%v", rep, err)
+			}
+			got, err := os.ReadFile(filepath.Join(cloneB, "doc.txt"))
+			if err != nil {
+				t.Fatalf("read doc.txt: %v", err)
+			}
+			if !strings.Contains(string(got), "other1") || !strings.Contains(string(got), "local1") {
+				t.Fatalf("expected both upstream line1 edit (other1) and replayed line9 (local1), got %q", string(got))
+			}
+		})
+
+		t.Run("PartialMultiFileRevertKept", func(t *testing.T) {
+			_, cloneA, cloneB, r := setupTwoClones(t)
+			sA := New(r)
+			sB := New(r)
+			cfg := config.DefaultConfig()
+			repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+			repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+			if err := os.WriteFile(filepath.Join(cloneA, "f1.txt"), []byte("a0\n"), 0o644); err != nil {
+				t.Fatalf("write f1: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "f2.txt"), []byte("b0\n"), 0o644); err != nil {
+				t.Fatalf("write f2: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A0: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A (B): %v", err)
+			}
+			if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+				t.Fatalf("sync B (B): %v", err)
+			}
+
+			if err := os.WriteFile(filepath.Join(cloneB, "f1.txt"), []byte("a1\n"), 0o644); err != nil {
+				t.Fatalf("write local f1: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneB, "f2.txt"), []byte("b1\n"), 0o644); err != nil {
+				t.Fatalf("write local f2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "f1.txt"); err != nil {
+				t.Fatalf("stage f1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "f2.txt"); err != nil {
+				t.Fatalf("stage f2: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1 multi"); err != nil {
+				t.Fatalf("commit L1 multi: %v", err)
+			}
+
+			// Upstream resets to A, applies L1', edits f1->a2, reverts f2->b0.
+			if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+				t.Fatalf("reset cloneA to A: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "f1.txt"), []byte("a1\n"), 0o644); err != nil {
+				t.Fatalf("write L1' f1: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "f2.txt"), []byte("b1\n"), 0o644); err != nil {
+				t.Fatalf("write L1' f2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "f1.txt"); err != nil {
+				t.Fatalf("stage L1' f1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "f2.txt"); err != nil {
+				t.Fatalf("stage L1' f2: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream L1 prime"); err != nil {
+				t.Fatalf("commit L1': %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "f1.txt"), []byte("a2\n"), 0o644); err != nil {
+				t.Fatalf("write f1 a2: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "f2.txt"), []byte("b0\n"), 0o644); err != nil {
+				t.Fatalf("write f2 b0: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "f1.txt"); err != nil {
+				t.Fatalf("stage f1 a2: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "f2.txt"); err != nil {
+				t.Fatalf("stage f2 b0: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "edit f1 and revert f2"); err != nil {
+				t.Fatalf("commit partial revert: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+				t.Fatalf("force push partial revert: %v", err)
+			}
+
+			rep, err := sB.SyncOnce(ctx, repoB, cfg)
+			if err != nil {
+				t.Fatalf("SyncOnce partial revert err=%v rep=%+v", err, rep)
+			}
+			if rep.ConflictBranch == "" {
+				t.Fatalf("expected conflict backup branch instead of silently dropping partially reverted commit, got %+v", rep)
+			}
+			showRes, err := r.Run(ctx, cloneB, r.LocalTimeout, "show", rep.ConflictBranch+":f2.txt")
+			if err != nil || strings.TrimSpace(showRes.Stdout) != "b1" {
+				t.Fatalf("expected conflict branch to preserve f2.txt=b1, got %q (err=%v)", showRes.Stdout, err)
+			}
+		})
+
+		t.Run("LocalRevertThenReapplyKept", func(t *testing.T) {
+			_, cloneA, cloneB, r := setupTwoClones(t)
+			sA := New(r)
+			sB := New(r)
+			cfg := config.DefaultConfig()
+			repoA := config.RepoConfig{Name: "notes", Path: cloneA, Branch: "main", Remote: "origin"}
+			repoB := config.RepoConfig{Name: "notes", Path: cloneB, Branch: "main", Remote: "origin"}
+
+			if err := os.WriteFile(filepath.Join(cloneA, "b.txt"), []byte("dropped B\n"), 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+			if _, err := sA.SyncOnce(ctx, repoA, cfg); err != nil {
+				t.Fatalf("sync A (B): %v", err)
+			}
+			if _, err := sB.SyncOnce(ctx, repoB, cfg); err != nil {
+				t.Fatalf("sync B (B): %v", err)
+			}
+
+			// Local commits L1 -> R1 (revert L1) -> L1_again.
+			if err := os.WriteFile(filepath.Join(cloneB, "l1.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write L1: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "l1.txt"); err != nil {
+				t.Fatalf("stage L1: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1"); err != nil {
+				t.Fatalf("commit L1: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneB, r.LocalTimeout, "revert", "--no-edit", "HEAD"); err != nil {
+				t.Fatalf("local revert R1: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneB, "l1.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write L1_again: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneB, "l1.txt"); err != nil {
+				t.Fatalf("stage L1_again: %v", err)
+			}
+			if err := r.Commit(ctx, cloneB, "local L1 again"); err != nil {
+				t.Fatalf("commit L1_again: %v", err)
+			}
+
+			// Upstream only integrated L1' once + C.
+			if err := r.ResetHard(ctx, cloneA, "HEAD~1"); err != nil {
+				t.Fatalf("reset cloneA to A: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "l1.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write L1': %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "l1.txt"); err != nil {
+				t.Fatalf("stage L1': %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream L1 prime"); err != nil {
+				t.Fatalf("commit L1': %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cloneA, "c.txt"), []byte("C\n"), 0o644); err != nil {
+				t.Fatalf("write C: %v", err)
+			}
+			if err := r.StagePath(ctx, cloneA, "c.txt"); err != nil {
+				t.Fatalf("stage C: %v", err)
+			}
+			if err := r.Commit(ctx, cloneA, "upstream C"); err != nil {
+				t.Fatalf("commit C: %v", err)
+			}
+			if _, err := r.Run(ctx, cloneA, r.NetworkTimeout, "push", "-f", "origin", "main"); err != nil {
+				t.Fatalf("force push C: %v", err)
+			}
+
+			rep, err := sB.SyncOnce(ctx, repoB, cfg)
+			if err != nil || rep.State != StateSynced || rep.ConflictBranch != "" {
+				t.Fatalf("SyncOnce failed on local revert+reapply: rep=%+v err=%v", rep, err)
+			}
+			l1Bytes, err := os.ReadFile(filepath.Join(cloneB, "l1.txt"))
+			if err != nil || strings.TrimSpace(string(l1Bytes)) != "v1" {
+				t.Fatalf("expected reapplied l1.txt=v1 preserved, got %q (err=%v)", string(l1Bytes), err)
+			}
+		})
+
+		t.Run("LiteralGlobFilename", func(t *testing.T) {
+			dir := t.TempDir()
+			r := gitexec.NewRunner()
+			if _, err := r.Run(ctx, dir, r.LocalTimeout, "init", "-b", "main"); err != nil {
+				t.Fatalf("init repo: %v", err)
+			}
+			_, _ = r.Run(ctx, dir, r.LocalTimeout, "config", "user.email", "t@t.test")
+			_, _ = r.Run(ctx, dir, r.LocalTimeout, "config", "user.name", "Test")
+			if err := os.WriteFile(filepath.Join(dir, "a1.txt"), []byte("one\n"), 0o644); err != nil {
+				t.Fatalf("write a1.txt: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "a[1].txt"), []byte("lit\n"), 0o644); err != nil {
+				t.Fatalf("write a[1].txt: %v", err)
+			}
+			if err := r.StagePath(ctx, dir, "a1.txt"); err != nil {
+				t.Fatalf("stage a1: %v", err)
+			}
+			if err := r.StagePath(ctx, dir, "a[1].txt"); err != nil {
+				t.Fatalf("stage a[1]: %v", err)
+			}
+			if err := r.Commit(ctx, dir, "base"); err != nil {
+				t.Fatalf("commit base: %v", err)
+			}
+			revBase, err := r.RevParseHead(ctx, dir)
+			if err != nil {
+				t.Fatalf("RevParseHead base: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "a1.txt"), []byte("changed\n"), 0o644); err != nil {
+				t.Fatalf("modify a1.txt: %v", err)
+			}
+			if err := r.StagePath(ctx, dir, "a1.txt"); err != nil {
+				t.Fatalf("stage changed a1: %v", err)
+			}
+			if err := r.Commit(ctx, dir, "edit sibling a1"); err != nil {
+				t.Fatalf("commit sibling: %v", err)
+			}
+			revSibling, err := r.RevParseHead(ctx, dir)
+			if err != nil {
+				t.Fatalf("RevParseHead sibling: %v", err)
+			}
+			// Without :(top,literal), git diff treats a[1].txt as matching a1.txt!
+			equal, err := r.DiffPathsEqual(ctx, dir, revBase, revSibling, []string{"a[1].txt"})
+			if err != nil {
+				t.Fatalf("DiffPathsEqual: %v", err)
+			}
+			if !equal {
+				t.Fatal("expected literal a[1].txt to be equal despite sibling a1.txt change")
 			}
 		})
 	})

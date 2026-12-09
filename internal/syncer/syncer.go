@@ -1148,63 +1148,143 @@ func (s *Syncer) findConfirmedIntegratedCommits(ctx context.Context, repoDir, ta
 	if err != nil {
 		return nil, fmt.Errorf("inspect integrated patches via git cherry: %w", err)
 	}
-	var candidates []string
+	hasCandidate := false
 	for _, e := range entries {
 		if e.Symbol == "-" {
-			candidates = append(candidates, e.SHA)
+			hasCandidate = true
+			break
 		}
 	}
-	if len(candidates) == 0 {
+	if !hasCandidate {
 		return nil, nil
 	}
+	targetTree, err := s.Git.RevParse(ctx, repoDir, targetHead+"^{tree}")
+	if err != nil || strings.TrimSpace(targetTree) == "" {
+		return nil, fmt.Errorf("resolve target tree %s: %w", targetHead, err)
+	}
+	targetTree = strings.TrimSpace(targetTree)
 	upstreamIDs, err := s.Git.UpstreamPatchIDs(ctx, repoDir, mergeBase, targetHead)
 	if err != nil {
 		return nil, fmt.Errorf("compute upstream patch-ids: %w", err)
 	}
-	var dropSHAs []string
-	for _, sha := range candidates {
-		if _, pErr := s.Git.RevParse(ctx, repoDir, sha+"^"); pErr != nil {
-			continue
-		}
-		fwdID, err := s.Git.CommitPatchID(ctx, repoDir, sha, false)
-		if err != nil {
-			return nil, fmt.Errorf("compute patch-id for %s: %w", sha, err)
-		}
-		if fwdID == "" {
-			continue
-		}
-		revID, err := s.Git.CommitPatchID(ctx, repoDir, sha, true)
-		if err != nil {
-			return nil, fmt.Errorf("compute reverse patch-id for %s: %w", sha, err)
-		}
-		lastFwd := -1
-		lastRev := -1
-		for idx, id := range upstreamIDs {
-			if id == fwdID {
-				lastFwd = idx
+
+	retainedPaths := make(map[string]bool)
+	consumedFwd := make(map[string]int)
+	markRetainedPaths := func(sha string, precomputed []string) error {
+		if precomputed != nil {
+			for _, p := range precomputed {
+				retainedPaths[p] = true
 			}
-			if revID != "" && id == revID {
-				lastRev = idx
-			}
+			return nil
 		}
-		if lastFwd == -1 || (revID != "" && lastRev > lastFwd) {
-			continue
+		parents, err := s.Git.CommitParents(ctx, repoDir, sha)
+		if err != nil {
+			return fmt.Errorf("inspect parents of %s: %w", sha, err)
+		}
+		if len(parents) != 1 {
+			return nil
 		}
 		paths, err := s.Git.CommitTouchedPaths(ctx, repoDir, sha)
 		if err != nil {
-			return nil, fmt.Errorf("list touched paths for %s: %w", sha, err)
+			return fmt.Errorf("list touched paths for %s: %w", sha, err)
+		}
+		for _, p := range paths {
+			retainedPaths[p] = true
+		}
+		return nil
+	}
+	netUpstreamAvailable := func(fwdID, revID string) int {
+		lastRev := -1
+		if revID != "" {
+			for idx, id := range upstreamIDs {
+				if id == revID {
+					lastRev = idx
+				}
+			}
+		}
+		fwdCount := 0
+		for idx, id := range upstreamIDs {
+			if idx > lastRev && id == fwdID {
+				fwdCount++
+			}
+		}
+		return fwdCount - consumedFwd[fwdID]
+	}
+
+	var dropSHAs []string
+	for _, e := range entries {
+		if e.Symbol != "-" {
+			if err := markRetainedPaths(e.SHA, nil); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		parents, err := s.Git.CommitParents(ctx, repoDir, e.SHA)
+		if err != nil {
+			return nil, fmt.Errorf("inspect parents of %s: %w", e.SHA, err)
+		}
+		if len(parents) != 1 {
+			continue
+		}
+		paths, err := s.Git.CommitTouchedPaths(ctx, repoDir, e.SHA)
+		if err != nil {
+			return nil, fmt.Errorf("list touched paths for %s: %w", e.SHA, err)
 		}
 		if len(paths) == 0 {
 			continue
 		}
-		sameAsParent, err := s.Git.DiffPathsEqual(ctx, repoDir, sha+"^", targetHead, paths)
-		if err != nil {
-			return nil, fmt.Errorf("compare touched paths against target for %s: %w", sha, err)
+		retainedOverlap := false
+		for _, p := range paths {
+			if retainedPaths[p] {
+				retainedOverlap = true
+				break
+			}
 		}
-		if sameAsParent {
+		if retainedOverlap {
+			_ = markRetainedPaths(e.SHA, paths)
 			continue
 		}
-		dropSHAs = append(dropSHAs, sha)
+		fwdID, err := s.Git.CommitPatchID(ctx, repoDir, e.SHA, false)
+		if err != nil {
+			return nil, fmt.Errorf("compute patch-id for %s: %w", e.SHA, err)
+		}
+		if fwdID == "" {
+			_ = markRetainedPaths(e.SHA, paths)
+			continue
+		}
+		revID, err := s.Git.CommitPatchID(ctx, repoDir, e.SHA, true)
+		if err != nil {
+			return nil, fmt.Errorf("compute reverse patch-id for %s: %w", e.SHA, err)
+		}
+		if netUpstreamAvailable(fwdID, revID) <= 0 {
+			_ = markRetainedPaths(e.SHA, paths)
+			continue
+		}
+		anyPathReverted := false
+		for _, p := range paths {
+			same, err := s.Git.DiffPathsEqual(ctx, repoDir, e.SHA+"^", targetHead, []string{p})
+			if err != nil {
+				return nil, fmt.Errorf("compare touched path %q against target for %s: %w", p, e.SHA, err)
+			}
+			if same {
+				anyPathReverted = true
+				break
+			}
+		}
+		if anyPathReverted {
+			_ = markRetainedPaths(e.SHA, paths)
+			continue
+		}
+		clean, mergedTree, err := s.Git.MergeTreeCheck(ctx, repoDir, e.SHA+"^", targetHead, e.SHA)
+		if err != nil {
+			return nil, fmt.Errorf("check 3-way merge of %s onto %s: %w", e.SHA, targetHead, err)
+		}
+		if clean && mergedTree != targetTree {
+			_ = markRetainedPaths(e.SHA, paths)
+			continue
+		}
+		consumedFwd[fwdID]++
+		dropSHAs = append(dropSHAs, e.SHA)
 	}
 	return dropSHAs, nil
 }

@@ -159,6 +159,11 @@ func ResolveKeepLocal(ctx context.Context, runner *gitexec.Runner, repo config.R
 	}
 
 	resumedCleanup := st.PendingDeleteConflict.matches(expectedCleanup)
+	if resumedCleanup {
+		if err := verifyBranchPublishedAtURL(ctx, runner, repo, pushURL, uploadPack, conflictSHA); err != nil {
+			return fmt.Errorf("pending cleanup record unverified for %s: %w", conflictBranch, err)
+		}
+	}
 	var verifiedLegacy *pendingConflictCleanup
 	if !resumedCleanup && st.PendingDeleteConflict.isLegacyV2ForBranch(conflictBranch) {
 		if gitexec.IsSCPStyleRemote(pushURL) {
