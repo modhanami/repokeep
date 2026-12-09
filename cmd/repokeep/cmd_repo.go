@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -87,23 +88,22 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 				return fmt.Errorf("git lfs install --local failed: %w", err)
 			}
 
-			cfgPath, cfg, err := loadConfig(opts)
+			cfgPath, err := config.ResolvePath(opts.configPath)
 			if err != nil {
 				return err
 			}
-			wasEmpty := len(cfg.Repos) == 0
-
-			if err := cfg.AddRepo(config.RepoConfig{
-				Name:     strings.TrimSpace(name),
-				Path:     repoRoot,
-				Branch:   branch,
-				Remote:   remote,
-				SyncMode: strings.TrimSpace(mode),
-				Paused:   false,
+			var wasEmpty bool
+			if _, err := config.Update(cfgPath, func(cfg *config.Config) error {
+				wasEmpty = len(cfg.Repos) == 0
+				return cfg.AddRepo(config.RepoConfig{
+					Name:     strings.TrimSpace(name),
+					Path:     repoRoot,
+					Branch:   branch,
+					Remote:   remote,
+					SyncMode: strings.TrimSpace(mode),
+					Paused:   false,
+				})
 			}); err != nil {
-				return err
-			}
-			if err := config.Save(cfgPath, cfg); err != nil {
 				return err
 			}
 
@@ -111,33 +111,51 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 			daemonReloaded := false
 			daemonStarted := false
 			serviceInstalled := false
+			var warnings []string
 
 			if _, err := client.Ping(ctx); err == nil {
 				if _, rErr := client.Reload(ctx); rErr == nil {
 					daemonReloaded = true
+				} else {
+					warnings = append(warnings, fmt.Sprintf("daemon reload failed (run `repokeep restart`): %v", rErr))
 				}
 			} else if !noAutostart {
 				exe, exeErr := os.Executable()
-				if exeErr == nil {
+				if exeErr != nil {
+					warnings = append(warnings, fmt.Sprintf("could not locate repokeep binary for autostart (run `repokeep start`): %v", exeErr))
+				} else {
 					if wasEmpty && !service.IsInstalled() {
-						if sErr := service.Install(exe); sErr == nil {
+						svcCfg, cfgArgErr := serviceConfigArg(opts)
+						if cfgArgErr != nil {
+							warnings = append(warnings, fmt.Sprintf("login service install skipped (run `repokeep service install`): %v", cfgArgErr))
+						} else if sErr := service.Install(exe, svcCfg); sErr == nil {
 							serviceInstalled = true
+						} else {
+							warnings = append(warnings, fmt.Sprintf("login service install failed (run `repokeep service install`): %v", sErr))
 						}
 					}
-					daemonArgs := []string{"daemon"}
-					if opts.configPath != "" {
-						daemonArgs = append(daemonArgs, "--config", cfgPath)
+					// On macOS, launchctl bootstrap with RunAtLoad=true may already start the daemon.
+					if serviceInstalled && runtime.GOOS == "darwin" && waitForDaemon(ctx, client, 2*time.Second) {
+						daemonStarted = true
 					}
-					if dErr := service.StartDetached(exe, daemonArgs...); dErr == nil {
-						if waitForDaemon(ctx, client, 3*time.Second) {
+					if !daemonStarted {
+						daemonArgs := []string{"daemon"}
+						if opts.configPath != "" {
+							daemonArgs = append(daemonArgs, "--config", cfgPath)
+						}
+						if dErr := service.StartDetached(exe, daemonArgs...); dErr != nil {
+							warnings = append(warnings, fmt.Sprintf("daemon startup failed (run `repokeep start`): %v", dErr))
+						} else if waitForDaemon(ctx, client, 3*time.Second) {
 							daemonStarted = true
+						} else {
+							warnings = append(warnings, "daemon launched but did not respond to IPC ping within 3s (check `repokeep logs`)")
 						}
 					}
 				}
 			}
 
 			if opts.jsonOut {
-				return printJSON(map[string]any{
+				payload := map[string]any{
 					"path":              repoRoot,
 					"name":              strings.TrimSpace(name),
 					"branch":            branch,
@@ -146,7 +164,11 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 					"daemon_reloaded":   daemonReloaded,
 					"daemon_started":    daemonStarted,
 					"service_installed": serviceInstalled,
-				})
+				}
+				if len(warnings) > 0 {
+					payload["warnings"] = warnings
+				}
+				return printJSON(payload)
 			}
 
 			label := repoRoot
@@ -169,6 +191,9 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 			} else if noAutostart {
 				fmt.Println("autostart skipped (--no-autostart); run `repokeep start` when ready")
 			}
+			for _, w := range warnings {
+				fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+			}
 			return nil
 		},
 	}
@@ -188,21 +213,25 @@ func newRemoveCmd(opts *cliOptions) *cobra.Command {
 		Short:   "Unregister a Git repository (by path, alias, or folder name)",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfgPath, cfg, err := loadConfig(opts)
+			cfgPath, err := config.ResolvePath(opts.configPath)
 			if err != nil {
 				return err
 			}
-			removed, err := cfg.RemoveRepo(args[0])
-			if err != nil {
+			if _, err := config.Update(cfgPath, func(cfg *config.Config) error {
+				removed, rmErr := cfg.RemoveRepo(args[0])
+				if rmErr != nil {
+					return rmErr
+				}
+				if !removed {
+					return fmt.Errorf("repo not registered: %s", args[0])
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
-			if !removed {
-				return fmt.Errorf("repo not registered: %s", args[0])
+			if _, reloadErr := notifyReload(cmd.Context(), cfgPath); reloadErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: removed %s from config, but daemon reload failed: %v\n", args[0], reloadErr)
 			}
-			if err := config.Save(cfgPath, cfg); err != nil {
-				return err
-			}
-			notifyReloadBestEffort(cmd.Context(), cfgPath)
 			fmt.Printf("removed %s\n", args[0])
 			return nil
 		},
@@ -245,14 +274,23 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 		return err
 	}
 
+	resolvedTarget := ""
+	if strings.TrimSpace(target) != "" {
+		_, repo, findErr := cfg.FindRepo(target)
+		if findErr != nil {
+			return findErr
+		}
+		resolvedTarget = repo.Path
+	}
+
 	// Prefer IPC when daemon is running so config and live workers stay synchronized.
 	client := ipc.NewClient(cfgPath)
 	if _, err := client.Ping(ctx); err == nil {
 		var res ipc.ActionResponse
 		if paused {
-			res, err = client.Pause(ctx, target)
+			res, err = client.Pause(ctx, resolvedTarget)
 		} else {
-			res, err = client.Resume(ctx, target)
+			res, err = client.Resume(ctx, resolvedTarget)
 		}
 		if err != nil {
 			return err
@@ -264,14 +302,18 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 		return nil
 	}
 
-	n, err := cfg.SetPaused(target, paused)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return fmt.Errorf("no matching repository found")
-	}
-	if err := config.Save(cfgPath, cfg); err != nil {
+	var count int
+	if _, err := config.Update(cfgPath, func(c *config.Config) error {
+		n, setErr := c.SetPaused(resolvedTarget, paused)
+		if setErr != nil {
+			return setErr
+		}
+		if n == 0 {
+			return fmt.Errorf("no matching repository found")
+		}
+		count = n
+		return nil
+	}); err != nil {
 		return err
 	}
 	action := "resumed"
@@ -279,9 +321,9 @@ func runPauseToggle(ctx context.Context, opts *cliOptions, target string, paused
 		action = "paused"
 	}
 	if opts.jsonOut {
-		return printJSON(map[string]any{"ok": true, "count": n, "action": action})
+		return printJSON(map[string]any{"ok": true, "count": count, "action": action})
 	}
-	fmt.Printf("%s %d repo(s)\n", action, n)
+	fmt.Printf("%s %d repo(s)\n", action, count)
 	return nil
 }
 
@@ -333,19 +375,27 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 					items = append(items, item)
 				}
 			} else {
+				resolvedTarget := ""
+				if strings.TrimSpace(target) != "" {
+					_, repo, findErr := cfg.FindRepo(target)
+					if findErr != nil {
+						return findErr
+					}
+					resolvedTarget = repo.Path
+				}
 				client := ipc.NewClient(cfgPath)
 				if _, pingErr := client.Ping(ctx); pingErr == nil {
-					res, err := client.Sync(ctx, target)
+					res, err := client.Sync(ctx, resolvedTarget)
 					if err != nil {
 						return err
 					}
 					items = res.Results
 				} else {
 					var selected []config.RepoConfig
-					if target == "" {
+					if resolvedTarget == "" {
 						selected = cfg.Repos
 					} else {
-						_, repo, err := cfg.FindRepo(target)
+						_, repo, err := cfg.FindRepo(resolvedTarget)
 						if err != nil {
 							return err
 						}
@@ -419,7 +469,7 @@ func newSyncCmd(opts *cliOptions) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview LFS rules, commit message, pull/push counts, and hooks without modifying git state")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview LFS rules, commit message, pull/push counts, and configured hooks (hooks are not executed) without modifying git state")
 	return cmd
 }
 
@@ -430,11 +480,15 @@ func formatFilePreview(files []string, limit int) string {
 	return fmt.Sprintf("%s, +%d more", strings.Join(files[:limit], ", "), len(files)-limit)
 }
 
-func notifyReloadBestEffort(ctx context.Context, cfgPath string) {
+func notifyReload(ctx context.Context, cfgPath string) (bool, error) {
 	client := ipc.NewClient(cfgPath)
-	if _, err := client.Ping(ctx); err == nil {
-		_, _ = client.Reload(ctx)
+	if _, err := client.Ping(ctx); err != nil {
+		return false, nil
 	}
+	if _, err := client.Reload(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func waitForDaemon(ctx context.Context, client *ipc.Client, timeout time.Duration) bool {

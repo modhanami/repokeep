@@ -3,6 +3,9 @@
 package service
 
 import (
+	"bytes"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,17 +22,19 @@ func plistPath() (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", ServiceLabel+".plist"), nil
 }
 
-func launchdLogPath() string {
+func launchdLogPath() (string, error) {
 	dir, err := os.UserCacheDir()
 	if err != nil || strings.TrimSpace(dir) == "" {
-		dir, _ = os.UserConfigDir()
-	}
-	if dir == "" {
-		return "/tmp/repokeep-launchd.log"
+		dir, err = os.UserConfigDir()
+		if err != nil || strings.TrimSpace(dir) == "" {
+			return "/tmp/repokeep-launchd.log", nil
+		}
 	}
 	logDir := filepath.Join(dir, "repokeep")
-	_ = os.MkdirAll(logDir, 0o755)
-	return filepath.Join(logDir, "launchd.log")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return "", fmt.Errorf("create launchd log dir %s: %w", logDir, err)
+	}
+	return filepath.Join(logDir, "launchd.log"), nil
 }
 
 func buildLaunchAgentPATH() string {
@@ -54,19 +59,47 @@ func buildLaunchAgentPATH() string {
 	return strings.Join(parts, ":")
 }
 
-// Install writes a macOS LaunchAgent plist with a complete PATH and loads it via launchctl.
-func Install(binaryPath string) error {
-	p, err := plistPath()
-	if err != nil {
-		return err
+func escapeXMLText(s string) (string, error) {
+	var b bytes.Buffer
+	if err := xml.EscapeText(&b, []byte(s)); err != nil {
+		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	logFile := launchdLogPath()
-	envPath := buildLaunchAgentPATH()
+	return b.String(), nil
+}
 
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+func renderLaunchAgentPlist(binaryPath, configPath, envPath, logFile string) (string, error) {
+	escLabel, err := escapeXMLText(ServiceLabel)
+	if err != nil {
+		return "", err
+	}
+	escBin, err := escapeXMLText(binaryPath)
+	if err != nil {
+		return "", err
+	}
+	escEnv, err := escapeXMLText(envPath)
+	if err != nil {
+		return "", err
+	}
+	escLog, err := escapeXMLText(logFile)
+	if err != nil {
+		return "", err
+	}
+
+	var argsBuf strings.Builder
+	argsBuf.WriteString("    <string>")
+	argsBuf.WriteString(escBin)
+	argsBuf.WriteString("</string>\n    <string>daemon</string>\n")
+	if strings.TrimSpace(configPath) != "" {
+		escCfg, err := escapeXMLText(configPath)
+		if err != nil {
+			return "", err
+		}
+		argsBuf.WriteString("    <string>--config</string>\n    <string>")
+		argsBuf.WriteString(escCfg)
+		argsBuf.WriteString("</string>\n")
+	}
+
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -74,9 +107,7 @@ func Install(binaryPath string) error {
   <string>%s</string>
   <key>ProgramArguments</key>
   <array>
-    <string>%s</string>
-    <string>daemon</string>
-  </array>
+%s  </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -89,21 +120,92 @@ func Install(binaryPath string) error {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
 </dict>
 </plist>
-`, ServiceLabel, binaryPath, envPath, logFile, logFile)
+`, escLabel, argsBuf.String(), escEnv, escLog, escLog), nil
+}
 
+// Install writes a macOS LaunchAgent plist with a complete PATH and loads it via launchctl.
+func Install(binaryPath, configPath string) error {
+	p, err := plistPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	logFile, err := launchdLogPath()
+	if err != nil {
+		return err
+	}
+	envPath := buildLaunchAgentPATH()
+
+	plist, err := renderLaunchAgentPlist(binaryPath, configPath, envPath, logFile)
+	if err != nil {
+		return fmt.Errorf("render launchd plist: %w", err)
+	}
 	if err := os.WriteFile(p, []byte(plist), 0o644); err != nil {
 		return err
 	}
 
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).Run()
-	if err := exec.Command("launchctl", "bootstrap", domain, p).Run(); err != nil {
-		_ = exec.Command("launchctl", "load", "-w", p).Run()
+	bootOut, bootErr := exec.Command("launchctl", "bootstrap", domain, p).CombinedOutput()
+	if bootErr != nil {
+		loadOut, loadErr := exec.Command("launchctl", "load", "-w", p).CombinedOutput()
+		if loadErr != nil {
+			return fmt.Errorf("load launchd agent failed (bootstrap: %v [%s]; load: %w [%s])",
+				bootErr, strings.TrimSpace(string(bootOut)), loadErr, strings.TrimSpace(string(loadOut)))
+		}
 	}
 	return nil
+}
+
+func isLaunchdNotLoaded(out []byte) bool {
+	s := strings.ToLower(string(out))
+	return strings.Contains(s, "no such process") ||
+		strings.Contains(s, "could not find service") ||
+		strings.Contains(s, "service cannot load") ||
+		strings.Contains(s, "not loaded")
+}
+
+func isLaunchdJobLoaded(domain string) (bool, error) {
+	out, err := exec.Command("launchctl", "print", domain+"/"+ServiceLabel).CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	if isLaunchdNotLoaded(out) {
+		return false, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || exitErr.ExitCode() == 3) {
+		return false, nil
+	}
+	return false, fmt.Errorf("check launchd job status: %w (%s)", err, strings.TrimSpace(string(out)))
+}
+
+// StopLoaded unloads the current-session launchd job if it is loaded (ensuring legacy KeepAlive=true plists stay stopped).
+func StopLoaded() error {
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	loaded, err := isLaunchdJobLoaded(domain)
+	if err != nil || !loaded {
+		return err
+	}
+	bootOut, bootErr := exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).CombinedOutput()
+	if bootErr == nil || isLaunchdNotLoaded(bootOut) {
+		return nil
+	}
+	p, pErr := plistPath()
+	if pErr == nil {
+		if unloadOut, unloadErr := exec.Command("launchctl", "unload", p).CombinedOutput(); unloadErr == nil || isLaunchdNotLoaded(unloadOut) {
+			return nil
+		}
+	}
+	return fmt.Errorf("stop launchd job: %w (%s)", bootErr, strings.TrimSpace(string(bootOut)))
 }
 
 // Uninstall unloads and removes the macOS LaunchAgent plist.
@@ -113,9 +215,19 @@ func Uninstall() error {
 		return err
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).Run()
-	_ = exec.Command("launchctl", "unload", "-w", p).Run()
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	bootOut, bootErr := exec.Command("launchctl", "bootout", domain+"/"+ServiceLabel).CombinedOutput()
+	if bootErr != nil && !isLaunchdNotLoaded(bootOut) {
+		unloadOut, unloadErr := exec.Command("launchctl", "unload", "-w", p).CombinedOutput()
+		if unloadErr != nil && !isLaunchdNotLoaded(unloadOut) {
+			// Verify whether the job is actually absent before failing.
+			loaded, checkErr := isLaunchdJobLoaded(domain)
+			if checkErr != nil || loaded {
+				return fmt.Errorf("unload launchd agent failed (bootout: %v [%s]; unload: %w [%s])",
+					bootErr, strings.TrimSpace(string(bootOut)), unloadErr, strings.TrimSpace(string(unloadOut)))
+			}
+		}
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -137,10 +249,13 @@ func Status() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := os.Stat(p); err == nil {
-		return "installed (" + p + ")", nil
+	if _, err := os.Stat(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "not installed", nil
+		}
+		return "", fmt.Errorf("stat launchd plist %s: %w", p, err)
 	}
-	return "not installed", nil
+	return "installed (" + p + ")", nil
 }
 
 // StartDetached spawns binaryPath with args in a new session detached from the terminal.
@@ -156,5 +271,11 @@ func StartDetached(binaryPath string, args ...string) error {
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }

@@ -156,7 +156,7 @@ go test ./...
    cd /path/to/your-repo
    repokeep add .
    ```
-   Auto-detects repo root, branch, and remote; enables login auto-start on first repo and launches daemon. Pass `--no-autostart` to manage `start` / `service install` manually.
+   Auto-detects repo root, branch, and remote. When no daemon is running, enables login auto-start on the first repo and launches the daemon (check `repokeep service status` or run `repokeep service install` if needed). Pass `--no-autostart` to manage `start` / `service install` manually.
 
 3. **Monitor:**
    ```sh
@@ -312,7 +312,7 @@ Env vars: `REPOKEEP_HOOK`, `REPOKEEP_REPO_PATH`, `REPOKEEP_REPO_NAME`, `REPOKEEP
 ```
 
 - **Watch & debounce:** Recursive `fsnotify` (`10s` debounce, `120s` max-wait, `20s` push cooldown). Skips `.gitignore`d paths and temp globs.
-- **Auto LFS & size cap:** Stages `.gitattributes` first (`*.ext` for binaries, exact path for `> 1 MB` non-binaries). Enforces `50 MB` cap via `block` or `skip`.
+- **Auto LFS & size cap:** Stages `.gitattributes` first (`*.ext` for binaries, exact path for `> 1 MB` non-binaries). Enforces `50 MB` cap via `block` or `skip` (under `skip`, oversized tracked edits stay unstaged and are preserved; remote `pull --rebase` pauses with an attention error rather than resetting them).
 - **Conflict recovery:** `pull --rebase` conflict -> abort rebase, push `sync-conflict/<host>-<YYYYMMDD-HHMMSS>`, fast-forward branch, `git lfs pull`, notify. Resolve via CLI:
   ```sh
   repokeep conflicts list
@@ -339,7 +339,7 @@ repokeep <command> --help
 | `remove <repo>` *(alias: `rm`)* | Unregister repo by path, alias, or folder name |
 | `pause [repo]` | Pause one repo or all repos |
 | `resume [repo]` | Resume one repo or all repos |
-| `sync [repo]` | Run immediate sync (`--dry-run` to preview) |
+| `sync [repo]` | Run immediate sync (`--dry-run` to preview without mutating git state; hooks are listed, not executed) |
 
 ### Observability & Diagnostics
 

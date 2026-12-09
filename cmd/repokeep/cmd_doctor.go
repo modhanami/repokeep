@@ -58,11 +58,15 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 				addCheck("git-lfs", true, vers.GitLFS, "")
 			}
 
-			// 2. Global git identity (auto-prompt with --fix when interactive TTY)
-			userName, _ := runner.ConfigGet(ctx, "", "user.name")
-			userEmail, _ := runner.ConfigGet(ctx, "", "user.email")
-			if (userName == "" || userEmail == "") && fix {
-				if isStdinTTY() {
+			// 2. Global git identity (auto-prompt with --fix when interactive TTY and not JSON mode)
+			userName, nameErr := runner.ConfigGet(ctx, "", "user.name")
+			userEmail, emailErr := runner.ConfigGet(ctx, "", "user.email")
+			if nameErr != nil {
+				addCheck("git identity", false, fmt.Sprintf("failed to read global git user.name: %v", nameErr), "")
+			} else if emailErr != nil {
+				addCheck("git identity", false, fmt.Sprintf("failed to read global git user.email: %v", emailErr), "")
+			} else {
+				if (userName == "" || userEmail == "") && fix && !opts.jsonOut && isStdinTTY() {
 					reader := bufio.NewReader(os.Stdin)
 					if userName == "" {
 						fmt.Print("Enter global git user.name: ")
@@ -83,20 +87,24 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 						}
 					}
 				}
-			}
-			if userName != "" && userEmail != "" {
-				addCheck("git identity", true, fmt.Sprintf("%s <%s>", userName, userEmail), "")
-			} else {
-				hasFixable = true
-				hint := `git config --global user.name "Your Name" && git config --global user.email "you@example.com"`
-				if !fix {
-					hint = "run `repokeep doctor --fix` or: " + hint
+				if userName != "" && userEmail != "" {
+					addCheck("git identity", true, fmt.Sprintf("%s <%s>", userName, userEmail), "")
+				} else {
+					hasFixable = true
+					hint := `git config --global user.name "Your Name" && git config --global user.email "you@example.com"`
+					if !fix {
+						hint = "run `repokeep doctor --fix` or: " + hint
+					}
+					addCheck("git identity", false, "global git user.name or user.email not set", hint)
 				}
-				addCheck("git identity", false, "global git user.name or user.email not set", hint)
 			}
 
 			// 3. Config & per-repo checks (including .repokeep.toml & LFS hooks)
+			resolvedCfgPath, _ := config.ResolvePath(opts.configPath)
 			cfgPath, cfg, cfgErr := loadConfig(opts)
+			if cfgPath == "" {
+				cfgPath = resolvedCfgPath
+			}
 			if cfgErr != nil {
 				addCheck("config", false, cfgErr.Error(), "run `repokeep config edit` to fix syntax/validation errors")
 			} else {
@@ -108,15 +116,13 @@ func newDoctorCmd(opts *cliOptions) *cobra.Command {
 						continue
 					}
 
-					// Validate optional repo-local .repokeep.toml if present.
+					// Validate optional repo-local .repokeep.toml if present or unreadable.
 					_, _, hasLocal, localErr := cfg.ResolveEffective(r)
-					if hasLocal {
-						localLabel := fmt.Sprintf("local:%s", r.DisplayName())
-						if localErr != nil {
-							addCheck(localLabel, false, localErr.Error(), "fix "+filepath.Join(r.Path, config.RepoConfigFileName))
-						} else {
-							addCheck(localLabel, true, config.RepoConfigFileName+" valid", "")
-						}
+					localLabel := fmt.Sprintf("local:%s", r.DisplayName())
+					if localErr != nil {
+						addCheck(localLabel, false, localErr.Error(), "fix "+filepath.Join(r.Path, config.RepoConfigFileName))
+					} else if hasLocal {
+						addCheck(localLabel, true, config.RepoConfigFileName+" valid", "")
 					}
 
 					lfsOK := runner.IsLFSInstalledLocal(ctx, r.Path)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,14 +33,22 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			logPath, _ := logging.DefaultLogPath()
+			logPath, logPathErr := logging.DefaultLogPath()
 			var mirror io.Writer
 			if noTray {
 				mirror = os.Stdout
 			}
-			logger, err := logging.New(logPath, mirror)
-			if err != nil {
+			var logger *logging.Logger
+			var fileLogErr error
+			if logPathErr != nil {
+				fileLogErr = logPathErr
+			} else {
+				logger, fileLogErr = logging.New(logPath, mirror)
+			}
+			if fileLogErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: file logging disabled (%s): %v\n", logPath, fileLogErr)
 				logger, _ = logging.New("", mirror)
+				logger.Warn("", "file logging disabled (%s): %v", logPath, fileLogErr)
 			}
 			defer logger.Close()
 
@@ -122,7 +131,11 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 						if err != nil {
 							return err
 						}
-						return service.Install(exe)
+						svcCfg, err := serviceConfigArg(opts)
+						if err != nil {
+							return err
+						}
+						return service.Install(exe, svcCfg)
 					}
 					return service.Uninstall()
 				},
@@ -173,7 +186,9 @@ func newRestartCmd(opts *cliOptions) *cobra.Command {
 		Use:   "restart",
 		Short: "Restart the background repokeep daemon",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_ = runStopDaemon(cmd.Context(), opts)
+			if err := runStopDaemon(cmd.Context(), opts); err != nil {
+				return err
+			}
 			return runStartDaemon(cmd.Context(), opts, noTray)
 		},
 	}
@@ -215,7 +230,7 @@ func runStartDaemon(ctx context.Context, opts *cliOptions, noTray bool) error {
 }
 
 func runStopDaemon(ctx context.Context, opts *cliOptions) error {
-	cfgPath, _, err := loadConfig(opts)
+	cfgPath, err := config.ResolvePath(opts.configPath)
 	if err != nil {
 		return err
 	}
@@ -227,6 +242,12 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 	if _, err := client.Shutdown(ctx); err != nil {
 		return err
 	}
+	// On macOS, unload any loaded launchd job so legacy KeepAlive=true plists do not respawn the daemon.
+	if runtime.GOOS == "darwin" {
+		if stopErr := service.StopLoaded(); stopErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not unload launchd job: %v\n", stopErr)
+		}
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := client.Ping(ctx); err != nil {
@@ -235,8 +256,14 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	fmt.Println("shutdown requested (daemon exiting)")
-	return nil
+	return fmt.Errorf("daemon did not stop within 3s after shutdown request")
+}
+
+func serviceConfigArg(opts *cliOptions) (string, error) {
+	if strings.TrimSpace(opts.configPath) == "" && strings.TrimSpace(os.Getenv("REPOKEEP_CONFIG")) == "" {
+		return "", nil
+	}
+	return config.ResolvePath(opts.configPath)
 }
 
 func newServiceCmd(opts *cliOptions) *cobra.Command {
@@ -253,7 +280,11 @@ func newServiceCmd(opts *cliOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := service.Install(exe); err != nil {
+				svcCfg, err := serviceConfigArg(opts)
+				if err != nil {
+					return err
+				}
+				if err := service.Install(exe, svcCfg); err != nil {
 					return err
 				}
 				fmt.Printf("installed login service for %s\n", exe)
@@ -278,6 +309,12 @@ func newServiceCmd(opts *cliOptions) *cobra.Command {
 				st, err := service.Status()
 				if err != nil {
 					return err
+				}
+				if opts.jsonOut {
+					return printJSON(map[string]any{
+						"installed": service.IsInstalled(),
+						"status":    st,
+					})
 				}
 				fmt.Println(st)
 				return nil

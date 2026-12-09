@@ -61,6 +61,15 @@ func newConflictsCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if opts.jsonOut {
+				return printJSON(map[string]any{
+					"repo":   repo.DisplayName(),
+					"path":   repo.Path,
+					"branch": branch,
+					"patch":  patch,
+					"diff":   out,
+				})
+			}
 			fmt.Print(out)
 			return nil
 		},

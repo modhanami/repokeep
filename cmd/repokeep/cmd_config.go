@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,9 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if opts.jsonOut {
+					return printJSON(map[string]string{"path": p})
+				}
 				fmt.Println(p)
 				return nil
 			},
@@ -50,10 +54,10 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 						return err
 					}
 					eff, _, hasLocal, effErr := cfg.ResolveEffective(*repo)
-					if effErr != nil {
-						eff = cfg.EffectiveFor(*repo)
-					}
 					if opts.jsonOut {
+						if effErr != nil {
+							return effErr
+						}
 						return printJSON(map[string]any{
 							"repo":             repo,
 							"has_local_config": hasLocal,
@@ -61,17 +65,20 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 						})
 					}
 					fmt.Printf("Repo: %s (%s)\n", repo.DisplayName(), repo.Path)
+					if effErr != nil {
+						fmt.Printf("Local config: %s (INVALID: %v)\n", config.RepoConfigFileName, effErr)
+						return effErr
+					}
 					if hasLocal {
-						if effErr != nil {
-							fmt.Printf("Local config: %s (INVALID: %v)\n", config.RepoConfigFileName, effErr)
-						} else {
-							fmt.Printf("Local config: %s (loaded)\n", config.RepoConfigFileName)
-						}
+						fmt.Printf("Local config: %s (loaded)\n", config.RepoConfigFileName)
 					}
 					tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 					fmt.Fprintln(tw, "KEY\tVALUE\tSOURCE")
 					for _, spec := range config.RepoKeys() {
-						val, src, _ := config.GetValueWithSource(cfg, repoTarget, spec.Name)
+						val, src, err := config.GetValueWithSource(cfg, repoTarget, spec.Name)
+						if err != nil {
+							return err
+						}
 						fmt.Fprintf(tw, "%s\t%s\t%s\n", spec.Name, formatConfigVal(val), src)
 					}
 					return tw.Flush()
@@ -123,17 +130,27 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				cfgPath, cfg, err := loadConfig(opts)
+				cfgPath, err := config.ResolvePath(opts.configPath)
 				if err != nil {
 					return err
 				}
-				if err := config.SetValues(&cfg, repoTarget, pairs); err != nil {
+				var resolvedRepoPath string
+				cfg, err := config.Update(cfgPath, func(c *config.Config) error {
+					if strings.TrimSpace(repoTarget) != "" {
+						_, r, findErr := c.FindRepo(repoTarget)
+						if findErr != nil {
+							return findErr
+						}
+						resolvedRepoPath = r.Path
+					}
+					return config.SetValues(c, repoTarget, pairs)
+				})
+				if err != nil {
 					return err
 				}
-				if err := config.Save(cfgPath, cfg); err != nil {
-					return err
+				if _, reloadErr := notifyReload(cmd.Context(), cfgPath); reloadErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: config saved, but daemon reload failed: %v\n", reloadErr)
 				}
-				notifyReloadBestEffort(cmd.Context(), cfgPath)
 				for _, p := range pairs {
 					if repoTarget != "" {
 						fmt.Printf("set [%s] %s = %s\n", repoTarget, p[0], p[1])
@@ -147,8 +164,8 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 						}
 						repoName := "notes"
 						branch := "main"
-						if repoTarget != "" {
-							if _, r, err := cfg.FindRepo(repoTarget); err == nil {
+						if resolvedRepoPath != "" {
+							if _, r, err := cfg.FindRepo(resolvedRepoPath); err == nil {
 								repoName = r.DisplayName()
 								branch = r.Branch
 							}
@@ -171,22 +188,25 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			Short: "Add an item to a list key (lfs_extensions, ignore_globs, extra_ignore_globs)",
 			Args:  cobra.ExactArgs(2),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cfgPath, cfg, err := loadConfig(opts)
+				cfgPath, err := config.ResolvePath(opts.configPath)
 				if err != nil {
 					return err
 				}
-				added, err := config.ListAdd(&cfg, repoTarget, args[0], args[1])
-				if err != nil {
+				var added bool
+				if _, err := config.Update(cfgPath, func(c *config.Config) error {
+					var addErr error
+					added, addErr = config.ListAdd(c, repoTarget, args[0], args[1])
+					return addErr
+				}); err != nil {
 					return err
 				}
 				if !added {
 					fmt.Printf("%s already contains %q\n", args[0], args[1])
 					return nil
 				}
-				if err := config.Save(cfgPath, cfg); err != nil {
-					return err
+				if _, reloadErr := notifyReload(cmd.Context(), cfgPath); reloadErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: config saved, but daemon reload failed: %v\n", reloadErr)
 				}
-				notifyReloadBestEffort(cmd.Context(), cfgPath)
 				fmt.Printf("added %q to %s\n", args[1], args[0])
 				return nil
 			},
@@ -196,21 +216,25 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			Short: "Remove an item from a list key",
 			Args:  cobra.ExactArgs(2),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cfgPath, cfg, err := loadConfig(opts)
+				cfgPath, err := config.ResolvePath(opts.configPath)
 				if err != nil {
 					return err
 				}
-				removed, err := config.ListRemove(&cfg, repoTarget, args[0], args[1])
-				if err != nil {
+				if _, err := config.Update(cfgPath, func(c *config.Config) error {
+					removed, rmErr := config.ListRemove(c, repoTarget, args[0], args[1])
+					if rmErr != nil {
+						return rmErr
+					}
+					if !removed {
+						return fmt.Errorf("%q not found in %s", args[1], args[0])
+					}
+					return nil
+				}); err != nil {
 					return err
 				}
-				if !removed {
-					return fmt.Errorf("%q not found in %s", args[1], args[0])
+				if _, reloadErr := notifyReload(cmd.Context(), cfgPath); reloadErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: config saved, but daemon reload failed: %v\n", reloadErr)
 				}
-				if err := config.Save(cfgPath, cfg); err != nil {
-					return err
-				}
-				notifyReloadBestEffort(cmd.Context(), cfgPath)
 				fmt.Printf("removed %q from %s\n", args[1], args[0])
 				return nil
 			},
@@ -224,17 +248,18 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 				if len(args) > 0 {
 					key = args[0]
 				}
-				cfgPath, cfg, err := loadConfig(opts)
+				cfgPath, err := config.ResolvePath(opts.configPath)
 				if err != nil {
 					return err
 				}
-				if err := config.ResetValue(&cfg, repoTarget, key); err != nil {
+				if _, err := config.Update(cfgPath, func(c *config.Config) error {
+					return config.ResetValue(c, repoTarget, key)
+				}); err != nil {
 					return err
 				}
-				if err := config.Save(cfgPath, cfg); err != nil {
-					return err
+				if _, reloadErr := notifyReload(cmd.Context(), cfgPath); reloadErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: config saved, but daemon reload failed: %v\n", reloadErr)
 				}
-				notifyReloadBestEffort(cmd.Context(), cfgPath)
 				if key == "" {
 					fmt.Println("reset configuration to defaults")
 				} else {
@@ -247,22 +272,29 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			Use:   "edit",
 			Short: "Open config.toml in your editor, validate on exit, and reload daemon",
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cfgPath, cfg, err := loadConfig(opts)
+				cfgPath, err := config.ResolvePath(opts.configPath)
 				if err != nil {
 					return err
 				}
-				if _, statErr := os.Stat(cfgPath); os.IsNotExist(statErr) {
-					if err := config.Save(cfgPath, cfg); err != nil {
-						return err
+				if _, statErr := os.Stat(cfgPath); statErr != nil {
+					if errors.Is(statErr, os.ErrNotExist) {
+						if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+							return err
+						}
+					} else {
+						return fmt.Errorf("stat config %s: %w", cfgPath, statErr)
 					}
 				}
-				editor := os.Getenv("VISUAL")
+				editor := strings.TrimSpace(os.Getenv("VISUAL"))
 				if editor == "" {
-					editor = os.Getenv("EDITOR")
+					editor = strings.TrimSpace(os.Getenv("EDITOR"))
 				}
 				var editCmd *exec.Cmd
 				if editor != "" {
-					parts := strings.Fields(editor)
+					parts, parseErr := splitEditorCommand(editor)
+					if parseErr != nil {
+						return parseErr
+					}
 					editCmd = exec.Command(parts[0], append(parts[1:], cfgPath)...)
 				} else if runtime.GOOS == "windows" {
 					editCmd = exec.Command("notepad.exe", cfgPath)
@@ -280,14 +312,72 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 				if _, err := config.Load(cfgPath); err != nil {
 					return fmt.Errorf("edited config is invalid: %w", err)
 				}
-				notifyReloadBestEffort(cmd.Context(), cfgPath)
-				fmt.Println("config validated and reloaded")
+				reloaded, reloadErr := notifyReload(cmd.Context(), cfgPath)
+				if reloadErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: config validated, but daemon reload failed: %v\n", reloadErr)
+					return nil
+				}
+				if reloaded {
+					fmt.Println("config validated and reloaded")
+				} else {
+					fmt.Println("config validated (daemon not running)")
+				}
 				return nil
 			},
 		},
 	)
 
 	return cmd
+}
+
+func splitEditorCommand(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("editor command is empty")
+	}
+	// If the entire string is an existing executable file path (e.g. unquoted path with spaces), use it directly.
+	if info, err := os.Stat(s); err == nil && !info.IsDir() {
+		return []string{s}, nil
+	}
+	var parts []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	hasToken := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch == '\'' && !inDouble:
+			inSingle = !inSingle
+			hasToken = true
+		case ch == '"' && !inSingle:
+			inDouble = !inDouble
+			hasToken = true
+		case ch == '\\' && !inSingle && i+1 < len(s) && (s[i+1] == '"' || (runtime.GOOS != "windows" && (s[i+1] == '\\' || s[i+1] == ' '))):
+			i++
+			cur.WriteByte(s[i])
+			hasToken = true
+		case (ch == ' ' || ch == '\t') && !inSingle && !inDouble:
+			if hasToken {
+				parts = append(parts, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteByte(ch)
+			hasToken = true
+		}
+	}
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("unterminated quote in editor command %q", raw)
+	}
+	if hasToken {
+		parts = append(parts, cur.String())
+	}
+	if len(parts) == 0 {
+		return nil, errors.New("editor command is empty")
+	}
+	return parts, nil
 }
 
 func parseSetPairs(args []string) ([][2]string, error) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/modhanami/repokeep/internal/config"
 	"github.com/modhanami/repokeep/internal/gitexec"
 	"github.com/modhanami/repokeep/internal/ipc"
 	"github.com/modhanami/repokeep/internal/logging"
@@ -85,24 +87,44 @@ func runStatusOnce(ctx context.Context, opts *cliOptions, clearScreen bool) erro
 			Repos:            make([]ipc.RepoStatus, 0, len(cfg.Repos)),
 		}
 		for _, r := range cfg.Repos {
-			cur, err := runner.CurrentBranch(ctx, r.Path)
-			if err != nil {
+			var inspectErrs []string
+			cur, curErr := runner.CurrentBranch(ctx, r.Path)
+			if curErr != nil {
 				cur = "ERR"
+				inspectErrs = append(inspectErrs, "branch: "+curErr.Error())
 			} else if cur == "" {
 				cur = "(detached)"
 			}
 			dirty := 0
-			if entries, err := runner.StatusPaths(ctx, r.Path); err == nil {
+			if entries, statusErr := runner.StatusPaths(ctx, r.Path); statusErr != nil {
+				inspectErrs = append(inspectErrs, "status: "+statusErr.Error())
+			} else {
 				dirty = len(entries)
 			}
-			ahead, behind, _ := runner.AheadBehind(ctx, r.Path, r.Remote, r.Branch)
-			conflicts, _ := runner.ConflictBranches(ctx, r.Path)
+			ahead, behind, abErr := runner.AheadBehind(ctx, r.Path, r.Remote, r.Branch)
+			if abErr != nil {
+				// Missing remote-tracking ref or unborn HEAD is normal for brand-new repos.
+				abMsg := strings.ToLower(abErr.Error())
+				if !strings.Contains(abMsg, "unknown revision") && !strings.Contains(abMsg, "ambiguous argument") {
+					inspectErrs = append(inspectErrs, "ahead/behind: "+abErr.Error())
+				}
+			}
+			conflicts, confErr := runner.ConflictBranches(ctx, r.Path)
+			if confErr != nil {
+				inspectErrs = append(inspectErrs, "conflicts: "+confErr.Error())
+			}
 
 			st := syncer.StateIdle
 			msg := "daemon stopped"
+			lastErr := ""
 			if r.Paused {
 				st = syncer.StatePaused
 				msg = "paused"
+			}
+			if len(inspectErrs) > 0 {
+				st = syncer.StateNeedsAttention
+				lastErr = strings.Join(inspectErrs, "; ")
+				msg = "git inspection failed: " + lastErr
 			}
 			statusResp.Repos = append(statusResp.Repos, ipc.RepoStatus{
 				Name:             r.DisplayName(),
@@ -114,6 +136,7 @@ func runStatusOnce(ctx context.Context, opts *cliOptions, clearScreen bool) erro
 				State:            st,
 				Color:            stateColor(st),
 				Message:          msg,
+				LastError:        lastErr,
 				ConflictBranches: conflicts,
 				Ahead:            ahead,
 				Behind:           behind,
@@ -197,7 +220,7 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 		Use:   "logs",
 		Short: "Show or live-tail daemon logs",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfgPath, _, err := loadConfig(opts)
+			cfgPath, err := config.ResolvePath(opts.configPath)
 			if err != nil {
 				return err
 			}
@@ -220,6 +243,9 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 					return err
 				}
 				if opts.jsonOut {
+					if entries == nil {
+						entries = []logging.Entry{}
+					}
 					return printJSON(entries)
 				}
 				for _, e := range entries {
@@ -235,13 +261,19 @@ func newLogsCmd(opts *cliOptions) *cobra.Command {
 			}
 			lines, err := logging.ReadTail(logPath, tail)
 			if err != nil {
-				if os.IsNotExist(err) {
+				if errors.Is(err, os.ErrNotExist) {
+					if opts.jsonOut {
+						return printJSON([]string{})
+					}
 					fmt.Printf("no log file yet (%s)\n", logPath)
 					return nil
 				}
 				return err
 			}
 			if opts.jsonOut {
+				if lines == nil {
+					lines = []string{}
+				}
 				return printJSON(lines)
 			}
 			for _, line := range lines {
