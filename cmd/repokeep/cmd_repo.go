@@ -134,8 +134,8 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 							warnings = append(warnings, fmt.Sprintf("login service install failed (run `repokeep service install`): %v", sErr))
 						}
 					}
-					// On macOS, launchctl bootstrap with RunAtLoad=true may already start the daemon.
-					if serviceInstalled && runtime.GOOS == "darwin" && waitForDaemon(ctx, client, 2*time.Second) {
+					// On macOS/Linux, service.Install may already start the daemon (launchd RunAtLoad / systemd restart).
+					if serviceInstalled && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && waitForDaemon(ctx, client, 2*time.Second) {
 						daemonStarted = true
 					}
 					if !daemonStarted {

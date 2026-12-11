@@ -4,7 +4,7 @@ Rough notes on how this side project is supposed to work. Nothing here is final.
 
 ## Goal
 
-Keep local Git + Git LFS folders synced to a remote (like GitHub) in the background on macOS and Windows, without manual commits and without being tied to one editor.
+Keep local Git + Git LFS folders synced to a remote (like GitHub) in the background on macOS, Windows, and Linux, without manual commits and without being tied to one editor.
 
 Original personal use case: a folder of AI agent notes by topic (steps, work SQL queries, and attachments in LFS so links do not rot) that does not fit inside AI rules or skills.
 
@@ -22,7 +22,7 @@ Original personal use case: a folder of AI agent notes by topic (steps, work SQL
   - `oversized_policy = "block"` (`"block"` halts repo sync until resolved; `"skip"` skips oversized files with a warning and continues syncing other files)
   - `lfs_extensions`: common images, PDFs, Office files, archives, videos, SQLite/Parquet
   - `ignore_globs`: `*.tmp`, `*.part`, `*.crdownload`, `~$*`, `*.swp`, `.DS_Store`, `Thumbs.db`
-- Local IPC control plane (Unix domain socket on macOS / Windows named pipe via `go-winio`) enforcing single-instance daemon execution, live config/repo reload, unified pause state, serialized `repokeep sync`, real-time `repokeep status [--watch]`, and streaming `repokeep logs -f`.
+- Local IPC control plane (Unix domain socket on macOS/Linux / Windows named pipe via `go-winio`) enforcing single-instance daemon execution, live config/repo reload, unified pause state, serialized `repokeep sync`, real-time `repokeep status [--watch]`, and streaming `repokeep logs -f`.
 - Rotating file logger (`<UserCacheDir>/repokeep/repokeep.log`, 5 MB rotation) and alert deduplication (30-minute cooldown per repo/state/message).
 
 ## Sync steps (per repo, one at a time)
@@ -48,7 +48,6 @@ Original personal use case: a folder of AI agent notes by topic (steps, work SQL
 
 ## Stuff skipped on purpose
 
-- Linux support (macOS and Windows only for now).
 - Full-screen Bubble Tea TUI (kept lean with colorized CLI + `status --watch` + `logs -f` + upgraded tray).
 - Built-in secret scanning (assume private repos / external tools).
 - Mass-delete confirmation prompts (Git history keeps deleted files).
