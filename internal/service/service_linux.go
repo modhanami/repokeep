@@ -25,6 +25,41 @@ func runSystemctlUser(args ...string) ([]byte, error) {
 	return exec.Command("systemctl", fullArgs...).CombinedOutput()
 }
 
+func runBusctlUserJSON(args ...string) ([]byte, error) {
+	fullArgs := append([]string{"--user", "--json=short"}, args...)
+	return exec.Command("busctl", fullArgs...).Output()
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "repokeep-*.service.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp systemd unit: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func(orig error) error {
+		if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(orig, rmErr)
+		}
+		return orig
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return cleanup(fmt.Errorf("write systemd unit: %w", err))
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return cleanup(fmt.Errorf("chmod systemd unit: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		return cleanup(fmt.Errorf("close systemd unit: %w", err))
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return cleanup(fmt.Errorf("replace systemd unit: %w", err))
+	}
+	return nil
+}
+
 // Install writes a systemd user service unit and enables + starts it via systemctl --user.
 func Install(binaryPath, configPath string) error {
 	unitPath, err := systemdUnitPath()
@@ -42,43 +77,46 @@ func Install(binaryPath, configPath string) error {
 		return fmt.Errorf("render systemd unit: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(dir, "repokeep-*.service.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp systemd unit: %w", err)
+	prevBytes, prevErr := os.ReadFile(unitPath)
+	hadPrev := prevErr == nil
+	if prevErr != nil && !errors.Is(prevErr, os.ErrNotExist) {
+		return fmt.Errorf("read existing systemd unit: %w", prevErr)
 	}
-	tmpName := tmp.Name()
-	cleanup := func(orig error) error {
-		if rmErr := os.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return errors.Join(orig, rmErr)
+
+	if err := writeFileAtomic(unitPath, []byte(unit), 0o644); err != nil {
+		return err
+	}
+
+	enabled := false
+	rollback := func(orig error) error {
+		var errs []error
+		errs = append(errs, orig)
+		if enabled && !hadPrev {
+			_, _ = runSystemctlUser("disable", "--now", SystemdUnitName)
 		}
-		return orig
-	}
-	if _, err := tmp.WriteString(unit); err != nil {
-		_ = tmp.Close()
-		return cleanup(fmt.Errorf("write systemd unit: %w", err))
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return cleanup(fmt.Errorf("chmod systemd unit: %w", err))
-	}
-	if err := tmp.Close(); err != nil {
-		return cleanup(fmt.Errorf("close systemd unit: %w", err))
-	}
-	if err := os.Rename(tmpName, unitPath); err != nil {
-		return cleanup(fmt.Errorf("replace systemd unit: %w", err))
+		if hadPrev {
+			if restoreErr := writeFileAtomic(unitPath, prevBytes, 0o644); restoreErr != nil {
+				errs = append(errs, fmt.Errorf("restore previous systemd unit: %w", restoreErr))
+			}
+		} else if rmErr := os.Remove(unitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove failed systemd unit: %w", rmErr))
+		}
+		_, _ = runSystemctlUser("daemon-reload")
+		return errors.Join(errs...)
 	}
 
 	if out, err := runSystemctlUser("daemon-reload"); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return fmt.Errorf("systemd user service requires systemctl (not found in PATH); unit written to %s", unitPath)
+			return rollback(fmt.Errorf("systemd user service requires systemctl (not found in PATH)"))
 		}
-		return fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return rollback(fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", err, strings.TrimSpace(string(out))))
 	}
 	if out, err := runSystemctlUser("enable", SystemdUnitName); err != nil {
-		return fmt.Errorf("systemctl --user enable %s failed: %w (%s)", SystemdUnitName, err, strings.TrimSpace(string(out)))
+		return rollback(fmt.Errorf("systemctl --user enable %s failed: %w (%s)", SystemdUnitName, err, strings.TrimSpace(string(out))))
 	}
+	enabled = true
 	if out, err := runSystemctlUser("restart", SystemdUnitName); err != nil {
-		return fmt.Errorf("systemctl --user restart %s failed: %w (%s)", SystemdUnitName, err, strings.TrimSpace(string(out)))
+		return rollback(fmt.Errorf("systemctl --user restart %s failed: %w (%s)", SystemdUnitName, err, strings.TrimSpace(string(out))))
 	}
 	return nil
 }
@@ -102,9 +140,52 @@ func OwnsPID(targetPID int) (bool, error) {
 	return info.pid == targetPID, nil
 }
 
+func populateSystemdStructuredProps(info *systemdJobInfo) {
+	unitOut, err := runBusctlUserJSON(
+		"call",
+		"org.freedesktop.systemd1",
+		"/org/freedesktop/systemd1",
+		"org.freedesktop.systemd1.Manager",
+		"GetUnit",
+		"s",
+		SystemdUnitName,
+	)
+	if err != nil {
+		return
+	}
+	objPath, err := parseBusctlObjectPath(unitOut)
+	if err != nil {
+		return
+	}
+	if execOut, err := runBusctlUserJSON(
+		"get-property",
+		"org.freedesktop.systemd1",
+		objPath,
+		"org.freedesktop.systemd1.Service",
+		"ExecStart",
+	); err == nil {
+		if args, ok := parseBusctlExecStartArgv(execOut); ok {
+			info.hasArgs = true
+			info.args = args
+		}
+	}
+	if envOut, err := runBusctlUserJSON(
+		"get-property",
+		"org.freedesktop.systemd1",
+		objPath,
+		"org.freedesktop.systemd1.Service",
+		"Environment",
+	); err == nil {
+		if env, ok := parseBusctlStringArray(envOut); ok {
+			info.hasEnv = true
+			info.env = env
+		}
+	}
+}
+
 // StopLoaded stops the systemd user service only when it belongs to the specified daemon PID/configPath.
 func StopLoaded(targetPID int, configPath, defaultConfigPath string, preConfirmed bool) error {
-	out, err := runSystemctlUser("show", "--no-pager", "--property=MainPID,ExecStart,Environment,ActiveState,LoadState", SystemdUnitName)
+	out, err := runSystemctlUser("show", "--no-pager", "--property=MainPID,ActiveState,LoadState", SystemdUnitName)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || isSystemdNotLoaded(out) || isSystemdBusUnavailable(out) {
 			return nil
@@ -115,7 +196,10 @@ func StopLoaded(targetPID int, configPath, defaultConfigPath string, preConfirme
 	if info.loadState == "not-found" || info.activeState == "inactive" {
 		return nil
 	}
-	if !systemdJobMatchesTarget(string(out), targetPID, configPath, defaultConfigPath, preConfirmed) {
+	if targetPID <= 0 || info.pid != targetPID {
+		populateSystemdStructuredProps(&info)
+	}
+	if !systemdJobMatchesTarget(info, targetPID, configPath, defaultConfigPath, preConfirmed) {
 		return nil
 	}
 	stopOut, stopErr := runSystemctlUser("stop", SystemdUnitName)
@@ -132,14 +216,16 @@ func Uninstall() error {
 		return err
 	}
 	if out, disErr := runSystemctlUser("disable", "--now", SystemdUnitName); disErr != nil {
-		if !errors.Is(disErr, exec.ErrNotFound) && !isSystemdNotLoaded(out) && !isSystemdBusUnavailable(out) {
+		if !isSystemdNotLoaded(out) {
 			return fmt.Errorf("disable systemd user service failed: %w (%s)", disErr, strings.TrimSpace(string(out)))
 		}
 	}
 	if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("remove systemd unit %s: %w", unitPath, err)
 	}
-	_, _ = runSystemctlUser("daemon-reload")
+	if out, reloadErr := runSystemctlUser("daemon-reload"); reloadErr != nil {
+		return fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", reloadErr, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 

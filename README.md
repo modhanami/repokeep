@@ -130,9 +130,14 @@ if ($userPath -notlike "*$goBin*") {
 }
 ```
 
-**macOS / Linux:**
+**macOS (zsh):**
 ```sh
 echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+```
+
+**Linux (bash):**
+```sh
+echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 ```
 
 </details>

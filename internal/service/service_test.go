@@ -158,14 +158,22 @@ func TestRenderSystemdUnit(t *testing.T) {
 		}
 	})
 
-	t.Run("escapes spaces quotes and percent specifiers", func(t *testing.T) {
-		unit, err := renderSystemdUnit(`/home/alice/my bin/repokeep`, `/home/alice/100% "work"/config.toml`, `/usr/bin`)
+	t.Run("escapes spaces quotes percent and dollar in ExecStart only", func(t *testing.T) {
+		unit, err := renderSystemdUnit(
+			`/home/alice/my bin/repokeep`,
+			`/home/alice/100% "${RK_UNSET}"/config.toml`,
+			`/opt/$HOME/bin:/usr/bin`,
+		)
 		if err != nil {
 			t.Fatalf("renderSystemdUnit: %v", err)
 		}
-		want := `ExecStart="/home/alice/my bin/repokeep" daemon --config "/home/alice/100%% \"work\"/config.toml"`
-		if !strings.Contains(unit, want) {
-			t.Fatalf("expected %q in unit:\n%s", want, unit)
+		wantExec := `ExecStart="/home/alice/my bin/repokeep" daemon --config "/home/alice/100%% \"$${RK_UNSET}\"/config.toml"`
+		if !strings.Contains(unit, wantExec) {
+			t.Fatalf("expected %q in unit:\n%s", wantExec, unit)
+		}
+		wantEnv := `Environment="PATH=/opt/$HOME/bin:/usr/bin"`
+		if !strings.Contains(unit, wantEnv) {
+			t.Fatalf("expected un-doubled dollar in Environment %q in unit:\n%s", wantEnv, unit)
 		}
 	})
 
@@ -202,49 +210,82 @@ func TestSystemdJobMatchesTarget(t *testing.T) {
 	altCfg := "/home/alice/.config/repokeep/work.toml"
 
 	t.Run("matches exact live PID", func(t *testing.T) {
-		out := "LoadState=loaded\nActiveState=active\nMainPID=4242\n"
-		if !systemdJobMatchesTarget(out, 4242, altCfg, defCfg, false) {
+		info := parseSystemdShow("LoadState=loaded\nActiveState=active\nMainPID=4242\n")
+		if !systemdJobMatchesTarget(info, 4242, altCfg, defCfg, false) {
 			t.Fatal("expected exact PID match to return true")
 		}
 	})
 
-	t.Run("matches explicit --config in ExecStart", func(t *testing.T) {
-		out := "MainPID=9999\nExecStart={ path=/usr/local/bin/repokeep ; argv[]=/usr/local/bin/repokeep daemon --config /home/alice/.config/repokeep/work.toml ; ignore_errors=no }\n"
-		if !systemdJobMatchesTarget(out, 4242, altCfg, defCfg, true) {
-			t.Fatal("expected matching --config in ExecStart to return true")
+	t.Run("parses busctl structured ExecStart preserving spaces in config path", func(t *testing.T) {
+		objPath, err := parseBusctlObjectPath([]byte(`{"type":"o","data":["/org/freedesktop/systemd1/unit/repokeep_2eservice"]}`))
+		if err != nil || objPath != "/org/freedesktop/systemd1/unit/repokeep_2eservice" {
+			t.Fatalf("parseBusctlObjectPath: got (%q, %v)", objPath, err)
 		}
-		if systemdJobMatchesTarget(out, 4242, defCfg, defCfg, true) {
-			t.Fatal("expected work.toml unit NOT to match default config")
+
+		rawExec := []byte(`{"type":"a(sasbttttuii)","data":[["/usr/local/bin/repokeep",["/usr/local/bin/repokeep","daemon","--config","/tmp/work notes.toml"],false,0,0,0,0,0,0,0]]}`)
+		args, ok := parseBusctlExecStartArgv(rawExec)
+		if !ok {
+			t.Fatal("expected parseBusctlExecStartArgv to succeed")
+		}
+		info := parseSystemdShow("MainPID=9999\nActiveState=active\nLoadState=loaded\n")
+		info.hasArgs = true
+		info.args = args
+
+		if !systemdJobMatchesTarget(info, 4242, "/tmp/work notes.toml", defCfg, false) {
+			t.Fatal("expected matching spaced --config to return true")
+		}
+		if systemdJobMatchesTarget(info, 4242, "/tmp/work", defCfg, true) {
+			t.Fatal("expected /tmp/work notes.toml unit NOT to match /tmp/work")
+		}
+		if systemdJobMatchesTarget(info, 4242, defCfg, defCfg, true) {
+			t.Fatal("expected custom unit NOT to match default config")
 		}
 	})
 
-	t.Run("matches default config when --config absent", func(t *testing.T) {
-		out := "MainPID=0\nExecStart={ path=/usr/local/bin/repokeep ; argv[]=/usr/local/bin/repokeep daemon ; ignore_errors=no }\n"
-		if !systemdJobMatchesTarget(out, 4242, defCfg, defCfg, true) {
+	t.Run("matches default config when structured --config absent", func(t *testing.T) {
+		info := parseSystemdShow("MainPID=0\nActiveState=active\nLoadState=loaded\n")
+		info.hasArgs = true
+		info.args = []string{"/usr/local/bin/repokeep", "daemon"}
+		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, true) {
 			t.Fatal("expected default-config unit to match default configPath")
 		}
-		if systemdJobMatchesTarget(out, 4242, altCfg, defCfg, true) {
+		if systemdJobMatchesTarget(info, 4242, altCfg, defCfg, true) {
 			t.Fatal("expected default-config unit NOT to match custom configPath")
 		}
 	})
 
-	t.Run("matches REPOKEEP_CONFIG in Environment", func(t *testing.T) {
-		out := "MainPID=8888\nExecStart={ path=/usr/local/bin/repokeep ; argv[]=/usr/local/bin/repokeep daemon ; ignore_errors=no }\nEnvironment=PATH=/usr/bin REPOKEEP_CONFIG=/home/alice/.config/repokeep/work.toml\n"
-		if !systemdJobMatchesTarget(out, 4242, altCfg, defCfg, false) {
-			t.Fatal("expected REPOKEEP_CONFIG match to return true")
+	t.Run("matches structured REPOKEEP_CONFIG with spaces in Environment", func(t *testing.T) {
+		rawEnv := []byte(`{"type":"as","data":["PATH=/usr/bin","REPOKEEP_CONFIG=/tmp/work notes.toml"]}`)
+		env, ok := parseBusctlStringArray(rawEnv)
+		if !ok {
+			t.Fatal("expected parseBusctlStringArray to succeed")
 		}
-		if systemdJobMatchesTarget(out, 4242, defCfg, defCfg, true) {
-			t.Fatal("expected REPOKEEP_CONFIG work.toml NOT to match default config")
+		info := parseSystemdShow("MainPID=8888\nActiveState=active\nLoadState=loaded\n")
+		info.hasArgs = true
+		info.args = []string{"/usr/local/bin/repokeep", "daemon"}
+		info.hasEnv = true
+		info.env = env
+		if !systemdJobMatchesTarget(info, 4242, "/tmp/work notes.toml", defCfg, false) {
+			t.Fatal("expected structured REPOKEEP_CONFIG match to return true")
+		}
+		if systemdJobMatchesTarget(info, 4242, "/tmp/work", defCfg, true) {
+			t.Fatal("expected structured REPOKEEP_CONFIG with spaces NOT to match prefix /tmp/work")
+		}
+		if systemdJobMatchesTarget(info, 4242, defCfg, defCfg, true) {
+			t.Fatal("expected REPOKEEP_CONFIG unit NOT to match default config")
 		}
 	})
 
-	t.Run("falls back to preConfirmed when ExecStart omitted", func(t *testing.T) {
-		out := "MainPID=7777\nActiveState=active\n"
-		if !systemdJobMatchesTarget(out, 4242, altCfg, defCfg, true) {
+	t.Run("falls back to preConfirmed when structured argv unavailable", func(t *testing.T) {
+		info := parseSystemdShow("MainPID=7777\nActiveState=active\nExecStart={ path=/usr/local/bin/repokeep ; argv[]=/usr/local/bin/repokeep daemon --config /tmp/work notes.toml ; ignore_errors=no }\n")
+		if info.hasArgs {
+			t.Fatal("expected parseSystemdShow not to parse ambiguous space-joined ExecStart")
+		}
+		if !systemdJobMatchesTarget(info, 4242, "/tmp/work", defCfg, true) {
 			t.Fatal("expected preConfirmed=true fallback")
 		}
-		if systemdJobMatchesTarget(out, 4242, altCfg, defCfg, false) {
-			t.Fatal("expected preConfirmed=false when PID mismatches and ExecStart omitted")
+		if systemdJobMatchesTarget(info, 4242, "/tmp/work", defCfg, false) {
+			t.Fatal("expected preConfirmed=false when PID mismatches and structured argv unavailable")
 		}
 	})
 }

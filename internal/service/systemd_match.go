@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,19 @@ func quoteSystemdArg(s string) (string, error) {
 		`\`, `\\`,
 		`"`, `\"`,
 		`%`, `%%`,
+	)
+	return `"` + replacer.Replace(s) + `"`, nil
+}
+
+func quoteSystemdExecArg(s string) (string, error) {
+	if strings.ContainsAny(s, "\r\n") {
+		return "", errors.New("systemd argument must not contain newlines")
+	}
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		`%`, `%%`,
+		`$`, `$$`,
 	)
 	return `"` + replacer.Replace(s) + `"`, nil
 }
@@ -50,13 +64,13 @@ func renderSystemdUnit(binaryPath, configPath, envPath string) (string, error) {
 	if strings.TrimSpace(binaryPath) == "" {
 		return "", errors.New("binary path is empty")
 	}
-	quotedBin, err := quoteSystemdArg(binaryPath)
+	quotedBin, err := quoteSystemdExecArg(binaryPath)
 	if err != nil {
 		return "", fmt.Errorf("quote binary path: %w", err)
 	}
 	execStart := quotedBin + " daemon"
 	if strings.TrimSpace(configPath) != "" {
-		quotedCfg, err := quoteSystemdArg(configPath)
+		quotedCfg, err := quoteSystemdExecArg(configPath)
 		if err != nil {
 			return "", fmt.Errorf("quote config path: %w", err)
 		}
@@ -89,8 +103,8 @@ type systemdJobInfo struct {
 	activeState string
 	args        []string
 	hasArgs     bool
-	hasEnvCfg   bool
-	envCfg      string
+	env         []string
+	hasEnv      bool
 }
 
 func parseSystemdShow(showOut string) systemdJobInfo {
@@ -113,77 +127,53 @@ func parseSystemdShow(showOut string) systemdJobInfo {
 			info.loadState = strings.TrimSpace(val)
 		case "ActiveState":
 			info.activeState = strings.TrimSpace(val)
-		case "ExecStart":
-			if args, ok := parseSystemdExecStartArgv(val); ok {
-				info.hasArgs = true
-				info.args = args
-			}
-		case "Environment":
-			for _, tok := range splitSystemdFields(val) {
-				ek, ev, hasEq := strings.Cut(tok, "=")
-				if hasEq && ek == "REPOKEEP_CONFIG" {
-					info.hasEnvCfg = true
-					info.envCfg = strings.TrimSpace(ev)
-				}
-			}
 		}
 	}
 	return info
 }
 
-func parseSystemdExecStartArgv(val string) ([]string, bool) {
-	const marker = "argv[]="
-	idx := strings.Index(val, marker)
-	if idx < 0 {
-		return nil, false
+func parseBusctlObjectPath(raw []byte) (string, error) {
+	var payload struct {
+		Data []string `json:"data"`
 	}
-	rest := val[idx+len(marker):]
-	if end := strings.Index(rest, " ; "); end >= 0 {
-		rest = rest[:end]
-	} else if end := strings.Index(rest, " }"); end >= 0 {
-		rest = rest[:end]
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
 	}
-	args := splitSystemdFields(strings.TrimSpace(rest))
-	if len(args) == 0 {
-		return nil, false
+	if len(payload.Data) == 0 || strings.TrimSpace(payload.Data[0]) == "" {
+		return "", errors.New("empty busctl object path")
 	}
-	return args, true
+	return payload.Data[0], nil
 }
 
-func splitSystemdFields(s string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	hasToken := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch {
-		case ch == '\\' && i+1 < len(s):
-			i++
-			cur.WriteByte(s[i])
-			hasToken = true
-		case ch == '"':
-			inQuote = !inQuote
-			hasToken = true
-		case (ch == ' ' || ch == '\t') && !inQuote:
-			if hasToken {
-				out = append(out, cur.String())
-				cur.Reset()
-				hasToken = false
-			}
-		default:
-			cur.WriteByte(ch)
-			hasToken = true
-		}
+func parseBusctlExecStartArgv(raw []byte) ([]string, bool) {
+	var payload struct {
+		Data [][]json.RawMessage `json:"data"`
 	}
-	if hasToken {
-		out = append(out, cur.String())
+	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.Data) == 0 {
+		return nil, false
 	}
-	return out
+	last := payload.Data[len(payload.Data)-1]
+	if len(last) < 2 {
+		return nil, false
+	}
+	var argv []string
+	if err := json.Unmarshal(last[1], &argv); err != nil || len(argv) == 0 {
+		return nil, false
+	}
+	return argv, true
 }
 
-func systemdJobMatchesTarget(showOut string, targetPID int, configPath, defaultConfigPath string, preConfirmed bool) bool {
-	info := parseSystemdShow(showOut)
+func parseBusctlStringArray(raw []byte) ([]string, bool) {
+	var payload struct {
+		Data []string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, false
+	}
+	return payload.Data, true
+}
+
+func systemdJobMatchesTarget(info systemdJobInfo, targetPID int, configPath, defaultConfigPath string, preConfirmed bool) bool {
 	if targetPID > 0 && info.pid == targetPID {
 		return true
 	}
@@ -192,11 +182,17 @@ func systemdJobMatchesTarget(showOut string, targetPID int, configPath, defaultC
 			return sameConfigPath(jobCfg, configPath)
 		}
 	}
-	if info.hasEnvCfg {
-		if info.envCfg != "" {
-			return sameConfigPath(info.envCfg, configPath)
+	if info.hasEnv {
+		for _, entry := range info.env {
+			ek, ev, hasEq := strings.Cut(entry, "=")
+			if hasEq && ek == "REPOKEEP_CONFIG" {
+				ev = strings.TrimSpace(ev)
+				if ev != "" {
+					return sameConfigPath(ev, configPath)
+				}
+				return sameConfigPath(defaultConfigPath, configPath)
+			}
 		}
-		return sameConfigPath(defaultConfigPath, configPath)
 	}
 	if info.hasArgs && len(info.args) > 0 {
 		return sameConfigPath(defaultConfigPath, configPath)
