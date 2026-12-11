@@ -132,12 +132,12 @@ if ($userPath -notlike "*$goBin*") {
 
 **macOS (zsh):**
 ```sh
-echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+echo 'export PATH="$(GOBIN=$(go env GOBIN); echo "${GOBIN:-$(go env GOPATH | cut -d: -f1)/bin}"):$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
 **Linux (bash):**
 ```sh
-echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+echo 'export PATH="$(GOBIN=$(go env GOBIN); echo "${GOBIN:-$(go env GOPATH | cut -d: -f1)/bin}"):$PATH"' >> ~/.bashrc && source ~/.bashrc
 ```
 
 </details>

@@ -64,7 +64,7 @@ func renderSystemdUnit(binaryPath, configPath, envPath string) (string, error) {
 	if strings.TrimSpace(binaryPath) == "" {
 		return "", errors.New("binary path is empty")
 	}
-	quotedBin, err := quoteSystemdExecArg(binaryPath)
+	quotedBin, err := quoteSystemdArg(binaryPath)
 	if err != nil {
 		return "", fmt.Errorf("quote binary path: %w", err)
 	}
@@ -145,32 +145,38 @@ func parseBusctlObjectPath(raw []byte) (string, error) {
 	return payload.Data[0], nil
 }
 
-func parseBusctlExecStartArgv(raw []byte) ([]string, bool) {
+func parseBusctlExecStartArgv(raw []byte) ([]string, error) {
 	var payload struct {
 		Data [][]json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.Data) == 0 {
-		return nil, false
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("unmarshal ExecStart JSON: %w", err)
+	}
+	if len(payload.Data) == 0 {
+		return nil, errors.New("empty ExecStart data")
 	}
 	last := payload.Data[len(payload.Data)-1]
 	if len(last) < 2 {
-		return nil, false
+		return nil, errors.New("missing argv tuple element in ExecStart")
 	}
 	var argv []string
-	if err := json.Unmarshal(last[1], &argv); err != nil || len(argv) == 0 {
-		return nil, false
+	if err := json.Unmarshal(last[1], &argv); err != nil {
+		return nil, fmt.Errorf("unmarshal ExecStart argv: %w", err)
 	}
-	return argv, true
+	if len(argv) == 0 {
+		return nil, errors.New("empty ExecStart argv")
+	}
+	return argv, nil
 }
 
-func parseBusctlStringArray(raw []byte) ([]string, bool) {
+func parseBusctlStringArray(raw []byte) ([]string, error) {
 	var payload struct {
 		Data []string `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("unmarshal string array JSON: %w", err)
 	}
-	return payload.Data, true
+	return payload.Data, nil
 }
 
 func systemdJobMatchesTarget(info systemdJobInfo, targetPID int, configPath, defaultConfigPath string, preConfirmed bool) bool {
@@ -194,7 +200,7 @@ func systemdJobMatchesTarget(info systemdJobInfo, targetPID int, configPath, def
 			}
 		}
 	}
-	if info.hasArgs && len(info.args) > 0 {
+	if info.hasArgs && len(info.args) > 0 && info.hasEnv {
 		return sameConfigPath(defaultConfigPath, configPath)
 	}
 	return preConfirmed

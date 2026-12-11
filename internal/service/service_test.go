@@ -158,16 +158,16 @@ func TestRenderSystemdUnit(t *testing.T) {
 		}
 	})
 
-	t.Run("escapes spaces quotes percent and dollar in ExecStart only", func(t *testing.T) {
+	t.Run("escapes spaces quotes percent and dollar in ExecStart args only", func(t *testing.T) {
 		unit, err := renderSystemdUnit(
-			`/home/alice/my bin/repokeep`,
+			`/home/alice/rk$test/my bin/repokeep`,
 			`/home/alice/100% "${RK_UNSET}"/config.toml`,
 			`/opt/$HOME/bin:/usr/bin`,
 		)
 		if err != nil {
 			t.Fatalf("renderSystemdUnit: %v", err)
 		}
-		wantExec := `ExecStart="/home/alice/my bin/repokeep" daemon --config "/home/alice/100%% \"$${RK_UNSET}\"/config.toml"`
+		wantExec := `ExecStart="/home/alice/rk$test/my bin/repokeep" daemon --config "/home/alice/100%% \"$${RK_UNSET}\"/config.toml"`
 		if !strings.Contains(unit, wantExec) {
 			t.Fatalf("expected %q in unit:\n%s", wantExec, unit)
 		}
@@ -223,9 +223,9 @@ func TestSystemdJobMatchesTarget(t *testing.T) {
 		}
 
 		rawExec := []byte(`{"type":"a(sasbttttuii)","data":[["/usr/local/bin/repokeep",["/usr/local/bin/repokeep","daemon","--config","/tmp/work notes.toml"],false,0,0,0,0,0,0,0]]}`)
-		args, ok := parseBusctlExecStartArgv(rawExec)
-		if !ok {
-			t.Fatal("expected parseBusctlExecStartArgv to succeed")
+		args, err := parseBusctlExecStartArgv(rawExec)
+		if err != nil {
+			t.Fatalf("expected parseBusctlExecStartArgv to succeed: %v", err)
 		}
 		info := parseSystemdShow("MainPID=9999\nActiveState=active\nLoadState=loaded\n")
 		info.hasArgs = true
@@ -242,23 +242,32 @@ func TestSystemdJobMatchesTarget(t *testing.T) {
 		}
 	})
 
-	t.Run("matches default config when structured --config absent", func(t *testing.T) {
+	t.Run("matches default config only when structured args and env both read", func(t *testing.T) {
 		info := parseSystemdShow("MainPID=0\nActiveState=active\nLoadState=loaded\n")
 		info.hasArgs = true
 		info.args = []string{"/usr/local/bin/repokeep", "daemon"}
-		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, true) {
+		info.hasEnv = true
+		info.env = []string{"PATH=/usr/bin"}
+		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
 			t.Fatal("expected default-config unit to match default configPath")
 		}
 		if systemdJobMatchesTarget(info, 4242, altCfg, defCfg, true) {
 			t.Fatal("expected default-config unit NOT to match custom configPath")
 		}
+
+		// When Environment lookup failed (hasEnv=false), do not infer default config.
+		info.hasEnv = false
+		info.env = nil
+		if systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
+			t.Fatal("expected missing Environment read NOT to infer default config")
+		}
 	})
 
 	t.Run("matches structured REPOKEEP_CONFIG with spaces in Environment", func(t *testing.T) {
 		rawEnv := []byte(`{"type":"as","data":["PATH=/usr/bin","REPOKEEP_CONFIG=/tmp/work notes.toml"]}`)
-		env, ok := parseBusctlStringArray(rawEnv)
-		if !ok {
-			t.Fatal("expected parseBusctlStringArray to succeed")
+		env, err := parseBusctlStringArray(rawEnv)
+		if err != nil {
+			t.Fatalf("expected parseBusctlStringArray to succeed: %v", err)
 		}
 		info := parseSystemdShow("MainPID=8888\nActiveState=active\nLoadState=loaded\n")
 		info.hasArgs = true

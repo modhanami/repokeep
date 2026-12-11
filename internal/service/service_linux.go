@@ -92,7 +92,9 @@ func Install(binaryPath, configPath string) error {
 		var errs []error
 		errs = append(errs, orig)
 		if enabled && !hadPrev {
-			_, _ = runSystemctlUser("disable", "--now", SystemdUnitName)
+			if out, disErr := runSystemctlUser("disable", "--now", SystemdUnitName); disErr != nil && !isSystemdNotLoaded(out) {
+				errs = append(errs, fmt.Errorf("rollback disable %s failed: %w (%s)", SystemdUnitName, disErr, strings.TrimSpace(string(out))))
+			}
 		}
 		if hadPrev {
 			if restoreErr := writeFileAtomic(unitPath, prevBytes, 0o644); restoreErr != nil {
@@ -101,7 +103,9 @@ func Install(binaryPath, configPath string) error {
 		} else if rmErr := os.Remove(unitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("remove failed systemd unit: %w", rmErr))
 		}
-		_, _ = runSystemctlUser("daemon-reload")
+		if out, reloadErr := runSystemctlUser("daemon-reload"); reloadErr != nil && !errors.Is(reloadErr, exec.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("rollback daemon-reload failed: %w (%s)", reloadErr, strings.TrimSpace(string(out))))
+		}
 		return errors.Join(errs...)
 	}
 
@@ -140,7 +144,7 @@ func OwnsPID(targetPID int) (bool, error) {
 	return info.pid == targetPID, nil
 }
 
-func populateSystemdStructuredProps(info *systemdJobInfo) {
+func populateSystemdStructuredProps(info *systemdJobInfo) error {
 	unitOut, err := runBusctlUserJSON(
 		"call",
 		"org.freedesktop.systemd1",
@@ -151,36 +155,46 @@ func populateSystemdStructuredProps(info *systemdJobInfo) {
 		SystemdUnitName,
 	)
 	if err != nil {
-		return
+		return fmt.Errorf("busctl GetUnit %s: %w", SystemdUnitName, err)
 	}
 	objPath, err := parseBusctlObjectPath(unitOut)
 	if err != nil {
-		return
+		return fmt.Errorf("parse busctl unit object path: %w", err)
 	}
-	if execOut, err := runBusctlUserJSON(
+	execOut, err := runBusctlUserJSON(
 		"get-property",
 		"org.freedesktop.systemd1",
 		objPath,
 		"org.freedesktop.systemd1.Service",
 		"ExecStart",
-	); err == nil {
-		if args, ok := parseBusctlExecStartArgv(execOut); ok {
-			info.hasArgs = true
-			info.args = args
-		}
+	)
+	if err != nil {
+		return fmt.Errorf("busctl get-property ExecStart: %w", err)
 	}
-	if envOut, err := runBusctlUserJSON(
+	args, err := parseBusctlExecStartArgv(execOut)
+	if err != nil {
+		return fmt.Errorf("parse ExecStart property: %w", err)
+	}
+	info.hasArgs = true
+	info.args = args
+
+	envOut, err := runBusctlUserJSON(
 		"get-property",
 		"org.freedesktop.systemd1",
 		objPath,
 		"org.freedesktop.systemd1.Service",
 		"Environment",
-	); err == nil {
-		if env, ok := parseBusctlStringArray(envOut); ok {
-			info.hasEnv = true
-			info.env = env
-		}
+	)
+	if err != nil {
+		return fmt.Errorf("busctl get-property Environment: %w", err)
 	}
+	env, err := parseBusctlStringArray(envOut)
+	if err != nil {
+		return fmt.Errorf("parse Environment property: %w", err)
+	}
+	info.hasEnv = true
+	info.env = env
+	return nil
 }
 
 // StopLoaded stops the systemd user service only when it belongs to the specified daemon PID/configPath.
@@ -197,7 +211,9 @@ func StopLoaded(targetPID int, configPath, defaultConfigPath string, preConfirme
 		return nil
 	}
 	if targetPID <= 0 || info.pid != targetPID {
-		populateSystemdStructuredProps(&info)
+		if propErr := populateSystemdStructuredProps(&info); propErr != nil && !preConfirmed {
+			return fmt.Errorf("inspect systemd user service properties: %w", propErr)
+		}
 	}
 	if !systemdJobMatchesTarget(info, targetPID, configPath, defaultConfigPath, preConfirmed) {
 		return nil
