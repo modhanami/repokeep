@@ -82,6 +82,13 @@ func Install(binaryPath, configPath string) error {
 	if prevErr != nil && !errors.Is(prevErr, os.ErrNotExist) {
 		return fmt.Errorf("read existing systemd unit: %w", prevErr)
 	}
+	wasEnabled := false
+	if hadPrev {
+		if enOut, enErr := runSystemctlUser("is-enabled", SystemdUnitName); enErr == nil {
+			state := strings.TrimSpace(string(enOut))
+			wasEnabled = state == "enabled" || state == "enabled-runtime"
+		}
+	}
 
 	if err := writeFileAtomic(unitPath, []byte(unit), 0o644); err != nil {
 		return err
@@ -91,8 +98,12 @@ func Install(binaryPath, configPath string) error {
 	rollback := func(orig error) error {
 		var errs []error
 		errs = append(errs, orig)
-		if enabled && !hadPrev {
-			if out, disErr := runSystemctlUser("disable", "--now", SystemdUnitName); disErr != nil && !isSystemdNotLoaded(out) {
+		if enabled && !wasEnabled {
+			disableArgs := []string{"disable", SystemdUnitName}
+			if !hadPrev {
+				disableArgs = []string{"disable", "--now", SystemdUnitName}
+			}
+			if out, disErr := runSystemctlUser(disableArgs...); disErr != nil && !isSystemdNotLoaded(out) {
 				errs = append(errs, fmt.Errorf("rollback disable %s failed: %w (%s)", SystemdUnitName, disErr, strings.TrimSpace(string(out))))
 			}
 		}

@@ -200,9 +200,6 @@ func systemdJobMatchesTarget(info systemdJobInfo, targetPID int, configPath, def
 			}
 		}
 	}
-	if info.hasArgs && len(info.args) > 0 && info.hasEnv {
-		return sameConfigPath(defaultConfigPath, configPath)
-	}
 	return preConfirmed
 }
 

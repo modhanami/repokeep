@@ -242,24 +242,26 @@ func TestSystemdJobMatchesTarget(t *testing.T) {
 		}
 	})
 
-	t.Run("matches default config only when structured args and env both read", func(t *testing.T) {
+	t.Run("does not infer default config from absent Environment override alone", func(t *testing.T) {
 		info := parseSystemdShow("MainPID=0\nActiveState=active\nLoadState=loaded\n")
 		info.hasArgs = true
 		info.args = []string{"/usr/local/bin/repokeep", "daemon"}
 		info.hasEnv = true
 		info.env = []string{"PATH=/usr/bin"}
-		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
-			t.Fatal("expected default-config unit to match default configPath")
+		if systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
+			t.Fatal("expected absent REPOKEEP_CONFIG in unit Environment NOT to infer default config without preConfirmed")
 		}
-		if systemdJobMatchesTarget(info, 4242, altCfg, defCfg, true) {
-			t.Fatal("expected default-config unit NOT to match custom configPath")
+		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, true) {
+			t.Fatal("expected preConfirmed=true to authorize stop when no conflicting config is present")
 		}
 
-		// When Environment lookup failed (hasEnv=false), do not infer default config.
-		info.hasEnv = false
-		info.env = nil
-		if systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
-			t.Fatal("expected missing Environment read NOT to infer default config")
+		// Explicitly empty REPOKEEP_CONFIG= affirmatively clears inherited manager env.
+		info.env = []string{"PATH=/usr/bin", "REPOKEEP_CONFIG="}
+		if !systemdJobMatchesTarget(info, 4242, defCfg, defCfg, false) {
+			t.Fatal("expected explicit empty REPOKEEP_CONFIG= to match default config")
+		}
+		if systemdJobMatchesTarget(info, 4242, altCfg, defCfg, true) {
+			t.Fatal("expected explicit empty REPOKEEP_CONFIG= NOT to match custom config")
 		}
 	})
 
