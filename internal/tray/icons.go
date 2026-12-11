@@ -26,7 +26,7 @@ var (
 )
 
 // IconBytes returns the embedded Keep Tower tray icon for the current OS
-// (multi-size 16x16 + 32x32 .ico on Windows, 32x32 .png on macOS).
+// (multi-size 16x16 + 32x32 .ico on Windows, 32x32 .png on macOS and Linux).
 func IconBytes(c Color) []byte {
 	if runtime.GOOS == "windows" {
 		switch c {

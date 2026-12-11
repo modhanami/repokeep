@@ -47,7 +47,7 @@ type repoSlot struct {
 	paused    bool
 }
 
-// NativeUI runs a macOS/Windows system tray icon and native OS notifications.
+// NativeUI runs a macOS/Windows/Linux system tray icon and native OS notifications.
 type NativeUI struct {
 	mu           sync.Mutex
 	autoStartMu  sync.Mutex

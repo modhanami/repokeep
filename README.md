@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/logo.png" alt="repokeep logo" width="96">
   <h1>repokeep</h1>
-  <p><b>Background Git + Git LFS folder sync for macOS and Windows.</b> Auto-commit, pull, and push notes, attachments, or any local Git repo. No manual commits, no WSL, no Obsidian required.</p>
+  <p><b>Background Git + Git LFS folder sync for macOS, Windows, and Linux.</b> Auto-commit, pull, and push notes, attachments, or any local Git repo. No manual commits, no WSL, no Obsidian required.</p>
 
   <a href="https://github.com/modhanami/repokeep/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/modhanami/repokeep/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="https://github.com/modhanami/repokeep/releases"><img src="https://img.shields.io/github/v/release/modhanami/repokeep?style=flat-square&logo=github" alt="Latest Release"></a>
   <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/modhanami/repokeep?style=flat-square&logo=go&logoColor=white" alt="Go Version"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey?style=flat-square" alt="Platforms: macOS and Windows">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square" alt="Platforms: macOS, Windows, and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/modhanami/repokeep?style=flat-square" alt="License"></a>
 
   <p>
@@ -44,7 +44,7 @@ Tray daemon wrapping system `git` and `git-lfs`. Built for:
 
 - **Notes & docs:** Sync Markdown, prompts, SQL, and repos from any editor or AI agent.
 - **Attachments:** Auto-track binaries and large files in Git LFS with size caps.
-- **Native macOS & Windows:** Single Go binary. No WSL, bash wrappers, or flashing console windows.
+- **Native macOS, Windows & Linux:** Single Go binary. No WSL, bash wrappers, or flashing console windows.
 - **Manual Git safety:** Auto-pauses on branch switch, merge, or rebase. Pushes conflicts to separate branches.
 
 <p align="center">
@@ -55,7 +55,7 @@ Tray daemon wrapping system `git` and `git-lfs`. Built for:
 
 | Feature | Summary |
 | --- | --- |
-| **Native Binary** | Single Go binary for macOS and Windows. Hidden background Git calls, no WSL. |
+| **Native Binary** | Single Go binary for macOS, Windows, and Linux. Hidden background Git calls, no WSL. |
 | **Sync Modes** | `two_way` (`pull --rebase` + `lfs pull` + `push`), `pull_only`, or `push_only`. |
 | **Auto LFS Guard** | Tracks binary extensions and `> 1 MB` files in `.gitattributes`. `50 MB` cap (`block` or `skip`). |
 | **Conflict Recovery** | Pushes local work to `sync-conflict/<host>-<timestamp>`, fast-forwards branch, resolves via CLI. |
@@ -74,13 +74,14 @@ Requires `git` **2.13+** and `git-lfs` **2.1+** (3.x recommended) on `PATH`:
 
 - **Windows:** [Git for Windows](https://git-scm.com/download/win) (bundles `git-lfs`) or `winget install -e --id Git.Git`.
 - **macOS:** `git` via Xcode CLT; `git-lfs` via `brew install git-lfs`.
+- **Linux:** Install `git` and `git-lfs` via your package manager (e.g. `sudo apt install git git-lfs` or `sudo dnf install git git-lfs`). Desktop tray uses D-Bus StatusNotifierItem/AppIndicator; headless sessions automatically fall back to `--no-tray` mode.
 
 *After install, run `repokeep doctor --fix`, then [Quick Start](#quick-start).*
 
 <details open>
-<summary><b>Prebuilt Binary (macOS & Windows, no Go needed)</b></summary>
+<summary><b>Prebuilt Binary (macOS, Windows & Linux, no Go needed)</b></summary>
 
-Download `repokeep-windows-amd64.exe`, `repokeep-darwin-arm64`, or `repokeep-darwin-amd64` from [GitHub Releases](https://github.com/modhanami/repokeep/releases) and put on `PATH`:
+Download `repokeep-windows-amd64.exe`, `repokeep-darwin-arm64`, `repokeep-darwin-amd64`, `repokeep-linux-amd64`, or `repokeep-linux-arm64` from [GitHub Releases](https://github.com/modhanami/repokeep/releases) and put on `PATH`:
 
 **Windows (PowerShell):**
 ```powershell
@@ -99,6 +100,12 @@ if ($userPath -notlike "*$binDir*") {
 ```sh
 chmod +x ./repokeep-darwin-*
 sudo mv ./repokeep-darwin-* /usr/local/bin/repokeep
+```
+
+**Linux (Terminal):**
+```sh
+chmod +x ./repokeep-linux-*
+sudo mv ./repokeep-linux-* /usr/local/bin/repokeep
 ```
 
 Checksums published per release in `SHA256SUMS.txt`.
@@ -123,7 +130,7 @@ if ($userPath -notlike "*$goBin*") {
 }
 ```
 
-**macOS (zsh):**
+**macOS / Linux:**
 ```sh
 echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
@@ -176,6 +183,7 @@ go test ./...
 
 - **macOS:** `~/Library/Application Support/repokeep/config.toml`
 - **Windows:** `%AppData%\repokeep\config.toml`
+- **Linux:** `~/.config/repokeep/config.toml` (respects `$XDG_CONFIG_HOME`)
 - **Override:** `--config <path>` or `REPOKEEP_CONFIG`
 - **Precedence:** `config.toml` repo override `>` `.repokeep.toml` `>` `config.toml` defaults (`repokeep config show --repo <name>`).
 
@@ -320,7 +328,7 @@ Env vars: `REPOKEEP_HOOK`, `REPOKEEP_REPO_PATH`, `REPOKEEP_REPO_NAME`, `REPOKEEP
   repokeep conflicts keep-local notes    # or: keep-remote
   ```
 - **Manual Git safety:** Calls system `git`/`git-lfs` with `GIT_TERMINAL_PROMPT=0` (hidden Windows console). Auto-pauses on branch switch, merge, rebase, or cherry-pick.
-- **IPC control plane:** Unix socket (macOS) / named pipe (Windows) for single-instance lock, live reload, serialized `sync`, `status`, and `logs -f`.
+- **IPC control plane:** Unix socket (macOS/Linux) / named pipe (Windows) for single-instance lock, live reload, serialized `sync`, `status`, and `logs -f`.
 
 ---
 
@@ -363,7 +371,7 @@ repokeep <command> --help
 | --- | --- |
 | `start` / `stop` / `restart` | Detached daemon control (`--no-tray` on `start`/`restart`) |
 | `daemon` | Foreground daemon (`--no-tray` for headless mode) |
-| `service <install\|uninstall\|status>` | Login auto-start (LaunchAgent on macOS / Registry Run on Windows) |
+| `service <install\|uninstall\|status>` | Login auto-start (LaunchAgent on macOS / Registry Run on Windows / systemd user unit on Linux) |
 | `completion <bash\|zsh\|fish\|powershell>` | Shell completion scripts |
 
 ### Global Flags
@@ -379,11 +387,11 @@ repokeep <command> --help
 
 ## Comparison
 
-Push-only on Linux? Use `gitwatch` or cron. `repokeep` targets native macOS/Windows two-way sync with LFS guardrails:
+Push-only on Linux/macOS? `gitwatch` or cron works great. `repokeep` targets native macOS/Windows/Linux two-way sync with LFS guardrails:
 
 | Feature | repokeep | [gitwatch](https://github.com/gitwatch/gitwatch) | [Obsidian Git](https://github.com/Vinzent03/obsidian-git) | 6-line script |
 | --- | --- | --- | --- | --- |
-| Native Windows + macOS | Yes (no WSL) | Bash (WSL on Windows) | Inside Obsidian | Per-OS script |
+| Native Windows + macOS + Linux | Yes (no WSL) | Bash (WSL on Windows) | Inside Obsidian | Per-OS script |
 | Two-way sync (`rebase` + `lfs`) | Yes | Push-only | Yes | Manual |
 | Non-blocking conflicts | Conflict branch + CLI | Fails until fixed | Manual | Halts |
 | Auto Git LFS + `50 MB` cap | Yes (`block` / `skip`) | No | Manual `.gitattributes` | No |

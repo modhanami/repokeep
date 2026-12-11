@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -33,6 +34,11 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			autoHeadless := false
+			if !noTray && runtime.GOOS == "linux" && !hasLinuxTraySession() {
+				autoHeadless = true
+				noTray = true
+			}
 			logPath, logPathErr := logging.DefaultLogPath()
 			var mirror io.Writer
 			if noTray {
@@ -51,6 +57,9 @@ func newDaemonCmd(opts *cliOptions) *cobra.Command {
 				logger.Warn("", "file logging disabled (%s): %v", logPath, fileLogErr)
 			}
 			defer logger.Close()
+			if autoHeadless {
+				logger.Info("", "no graphical/D-Bus session detected; running daemon in headless mode")
+			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -240,23 +249,23 @@ func runStopDaemon(ctx context.Context, opts *cliOptions) error {
 		fmt.Println("repokeep daemon is not running")
 		return nil
 	}
-	var ownsLaunchd bool
+	var ownsService bool
 	var defaultCfgPath string
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		var ownsErr error
-		ownsLaunchd, ownsErr = service.OwnsPID(ping.PID)
+		ownsService, ownsErr = service.OwnsPID(ping.PID)
 		if ownsErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not check launchd job ownership: %v\n", ownsErr)
+			fmt.Fprintf(os.Stderr, "warning: could not check login service ownership: %v\n", ownsErr)
 		}
 		defaultCfgPath, _ = config.DefaultPath()
 	}
 	if _, err := client.Shutdown(ctx); err != nil {
 		return err
 	}
-	// On macOS, unload the loaded launchd job only if it owns this daemon PID/config.
-	if runtime.GOOS == "darwin" {
-		if stopErr := service.StopLoaded(ping.PID, cfgPath, defaultCfgPath, ownsLaunchd); stopErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not unload launchd job: %v\n", stopErr)
+	// On macOS/Linux, stop the loaded login service only if it owns this daemon PID/config.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if stopErr := service.StopLoaded(ping.PID, cfgPath, defaultCfgPath, ownsService); stopErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not stop login service: %v\n", stopErr)
 		}
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -333,6 +342,26 @@ func newServiceCmd(opts *cliOptions) *cobra.Command {
 		},
 	)
 	return cmd
+}
+
+func hasLinuxTraySession() bool {
+	return hasLinuxTraySessionEnv(os.Getenv, os.Stat)
+}
+
+func hasLinuxTraySessionEnv(getenv func(string) string, stat func(string) (os.FileInfo, error)) bool {
+	hasDisplay := strings.TrimSpace(getenv("DISPLAY")) != "" || strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != ""
+	if !hasDisplay {
+		return false
+	}
+	if strings.TrimSpace(getenv("DBUS_SESSION_BUS_ADDRESS")) != "" {
+		return true
+	}
+	if xdgRuntime := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); xdgRuntime != "" {
+		if _, err := stat(filepath.Join(xdgRuntime, "bus")); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func toTraySpecs(repos []config.RepoConfig) []tray.RepoMenuSpec {

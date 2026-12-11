@@ -84,3 +84,37 @@ func TestServiceStatusJSON(t *testing.T) {
 		t.Fatalf("missing installed field in %s", out)
 	}
 }
+
+func TestHasLinuxTraySessionEnv(t *testing.T) {
+	statMissing := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	statPresent := func(string) (os.FileInfo, error) { return nil, nil }
+	envMap := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	if !hasLinuxTraySessionEnv(envMap(map[string]string{
+		"DISPLAY":                  ":0",
+		"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+	}), statMissing) {
+		t.Fatal("expected X11 + DBUS_SESSION_BUS_ADDRESS to report tray session available")
+	}
+
+	if !hasLinuxTraySessionEnv(envMap(map[string]string{
+		"WAYLAND_DISPLAY": "wayland-0",
+		"XDG_RUNTIME_DIR": "/run/user/1000",
+	}), statPresent) {
+		t.Fatal("expected Wayland + XDG_RUNTIME_DIR/bus to report tray session available")
+	}
+
+	if hasLinuxTraySessionEnv(envMap(map[string]string{
+		"XDG_RUNTIME_DIR": "/run/user/1000",
+	}), statPresent) {
+		t.Fatal("expected headless session without DISPLAY/WAYLAND_DISPLAY to return false")
+	}
+
+	if hasLinuxTraySessionEnv(envMap(map[string]string{
+		"DISPLAY": ":0",
+	}), statMissing) {
+		t.Fatal("expected DISPLAY without D-Bus session bus to return false")
+	}
+}

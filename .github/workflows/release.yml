@@ -30,6 +30,16 @@ jobs:
             goarch: amd64
             cgo: "1"
             out: repokeep-darwin-amd64
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            cgo: "0"
+            out: repokeep-linux-amd64
+          - os: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            cgo: "0"
+            out: repokeep-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout

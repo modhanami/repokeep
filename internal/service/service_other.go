@@ -1,10 +1,10 @@
-//go:build !darwin && !windows
+//go:build !darwin && !windows && !linux
 
 package service
 
 import "errors"
 
-var errUnsupportedOS = errors.New("repokeep login service supports macOS and Windows only")
+var errUnsupportedOS = errors.New("repokeep login service supports macOS, Windows, and Linux only")
 
 func Install(binaryPath, configPath string) error { return errUnsupportedOS }
 func OwnsPID(targetPID int) (bool, error) { return false, nil }
