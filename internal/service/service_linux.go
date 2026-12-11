@@ -84,9 +84,18 @@ func Install(binaryPath, configPath string) error {
 	}
 	wasEnabled := false
 	if hadPrev {
-		if enOut, enErr := runSystemctlUser("is-enabled", SystemdUnitName); enErr == nil {
-			state := strings.TrimSpace(string(enOut))
-			wasEnabled = state == "enabled" || state == "enabled-runtime"
+		enOut, enErr := runSystemctlUser("is-enabled", SystemdUnitName)
+		state := strings.TrimSpace(string(enOut))
+		switch state {
+		case "enabled":
+			wasEnabled = true
+		case "disabled", "static", "indirect", "not-found", "enabled-runtime", "linked", "linked-runtime", "masked", "masked-runtime", "generated", "transient", "bad":
+			wasEnabled = false
+		default:
+			if enErr != nil {
+				return fmt.Errorf("check existing systemd unit enabled state: %w (%s)", enErr, state)
+			}
+			return fmt.Errorf("unexpected systemd unit enabled state %q", state)
 		}
 	}
 
